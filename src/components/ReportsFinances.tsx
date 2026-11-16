@@ -53,6 +53,7 @@ import {
   isAssetTx,
   isExpenseTx,
   isIncomeTx,
+  isCashMode,
   calculateAssetDepreciationBreakdown,
   getIndianFYInfo
 } from '../services/ledgerService';
@@ -1021,12 +1022,8 @@ const ReportsFinances = () => {
     return Object.entries(breakdown).map(([name, value]) => ({ name, value }));
   };
 
-  // Helper to distinguish physical cash vs bank/digital payment mode
-  const isCashPaymentMode = (mode?: string): boolean => {
-    if (!mode) return false;
-    const m = mode.trim().toLowerCase();
-    return m === 'cash' || m.startsWith('cash') || m.includes('cash');
-  };
+  // Helper to distinguish physical cash vs bank/digital payment mode (shared single source of truth)
+  const isCashPaymentMode = (mode?: string): boolean => isCashMode(mode);
 
   // 5. Receipts and Payments Account (All Time)
   const processReceiptsAndPayments = (cutoffDate?: string) => {
@@ -1134,6 +1131,16 @@ const ReportsFinances = () => {
         } else {
           bankDepositPayments += amt;
         }
+      } else if (t.purchaseType === 'AccrualSettlement') {
+        // Settlement of previously accrued vendor/expense payable: actual cash/bank outflow without double-counting P&L
+        const label = 'Accrual Payable Settlements';
+        operatingPaymentsByCategory[label] = (operatingPaymentsByCategory[label] || 0) + amt;
+        totalOperatingPayments += amt;
+        if (isCash) {
+          cashOperatingPayments += amt;
+        } else {
+          bankOperatingPayments += amt;
+        }
       } else if (isExpenseTx(t)) {
         if (t.purchaseType === 'Accrual') return; // Unpaid accrual liability - no cash outflow
         operatingPaymentsByCategory[t.category] = (operatingPaymentsByCategory[t.category] || 0) + amt;
@@ -1217,11 +1224,12 @@ const ReportsFinances = () => {
     fees.forEach(f => {
       const paid = safeNum(f.amountPaid);
       const isCash = isCashPaymentMode(f.paymentMode);
-      if (paid > 0 && f.dueDate && !f.dueDate.startsWith(currentMonthPrefix) && f.dueDate < currentMonthPrefix) {
+      const feeDate = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
+      if (paid > 0 && feeDate < currentMonthPrefix) {
         openingBalance += paid;
         if (isCash) openingCashBalance += paid;
         else openingBankBalance += paid;
-      } else if (paid > 0 && f.dueDate && f.dueDate.startsWith(currentMonthPrefix)) {
+      } else if (paid > 0 && feeDate.startsWith(currentMonthPrefix)) {
         inflows += paid;
         if (isCash) cashInflows += paid;
         else bankInflows += paid;
@@ -1283,7 +1291,7 @@ const ReportsFinances = () => {
           capitalOutflows += amt;
           if (isCash) cashCapitalOutflows += amt;
           else bankCapitalOutflows += amt;
-        } else if (isExpenseTx(t)) {
+        } else if (t.purchaseType === 'AccrualSettlement' || isExpenseTx(t)) {
           if (t.purchaseType !== 'Accrual') {
             operatingOutflows += amt;
             if (isCash) cashOperatingOutflows += amt;

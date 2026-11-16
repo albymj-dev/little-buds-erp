@@ -336,12 +336,34 @@ export const isCashToBankTx = (t: FinanceTransaction): boolean => {
   if (t.transferDetails?.transferType === 'CashToBank') return true;
   if (t.transferDetails?.transferType === 'BankToCash') return false;
 
+  // Explicit Security Deposit records (Account 1300) must NEVER match Cash-to-Bank Contra
+  if (
+    !t.transferDetails &&
+    t.type !== 'Transfer' &&
+    t.purchaseType !== 'Transfer' &&
+    (t.type === 'Deposit' || t.purchaseType === 'Deposit' || !!t.depositDetails)
+  ) {
+    return false;
+  }
+
   const cat = (t.category || '').trim().toLowerCase();
   const desc = (t.description || '').trim().toLowerCase();
   const mode = (t.paymentMode || '').trim().toLowerCase();
 
   // Explicit security deposit categories must not match
-  if (cat.includes('security deposit') || cat.includes('rental deposit') || cat.includes('caution deposit')) {
+  if (
+    cat.includes('security deposit') ||
+    cat.includes('rental deposit') ||
+    cat.includes('caution deposit') ||
+    cat.includes('utility deposit') ||
+    cat.includes('lease deposit') ||
+    cat.includes('refundable')
+  ) {
+    return false;
+  }
+
+  // Never match withdrawal transactions as cash-to-bank
+  if (cat.includes('withdraw') || desc.includes('withdraw') || mode.includes('withdraw')) {
     return false;
   }
 
@@ -387,6 +409,16 @@ export const isCashToBankTx = (t: FinanceTransaction): boolean => {
 export const isBankToCashTx = (t: FinanceTransaction): boolean => {
   if (t.transferDetails?.transferType === 'BankToCash') return true;
   if (t.transferDetails?.transferType === 'CashToBank') return false;
+
+  // Explicit Security Deposit records (Account 1300) must NEVER match Bank-to-Cash Contra
+  if (
+    !t.transferDetails &&
+    t.type !== 'Transfer' &&
+    t.purchaseType !== 'Transfer' &&
+    (t.type === 'Deposit' || t.purchaseType === 'Deposit' || !!t.depositDetails)
+  ) {
+    return false;
+  }
 
   const cat = (t.category || '').trim().toLowerCase();
   const desc = (t.description || '').trim().toLowerCase();
@@ -439,24 +471,30 @@ export const isTransferTx = (t: FinanceTransaction): boolean => {
 export const isDepositTx = (t: FinanceTransaction): boolean => {
   // CRITICAL: Cash in hand deposited to bank is an internal Contra Transfer between Bank and Cash,
   // NOT a security deposit asset (Account 1300)!
-  if (isTransferTx(t) || isCashToBankTx(t) || isBankToCashTx(t)) return false;
+  if (t.type === 'Transfer' || t.purchaseType === 'Transfer' || !!t.transferDetails) return false;
+  if (isCashToBankTx(t) || isBankToCashTx(t)) return false;
+
+  if (
+    t.type === 'Deposit' ||
+    t.purchaseType === 'Deposit' ||
+    !!t.depositDetails
+  ) {
+    return true;
+  }
 
   const cat = (t.category || '').trim().toLowerCase();
   const desc = (t.description || '').trim().toLowerCase();
 
-  // Prevent any cash to bank deposit from matching
+  // Prevent any cash to bank deposit from matching on untyped/legacy entries
   if (cat.includes('cash') || cat.includes('to bank') || desc.includes('to bank')) {
     return false;
   }
 
-  return t.type === 'Deposit' || 
-         t.purchaseType === 'Deposit' || 
-         cat.includes('security deposit') ||
+  return cat.includes('security deposit') ||
          cat.includes('rental deposit') ||
          cat.includes('utility deposit') ||
          cat.includes('caution deposit') ||
-         cat.includes('lease deposit') ||
-         (!!t.depositDetails && !t.transferDetails);
+         cat.includes('lease deposit');
 };
 
 export const isInvestmentTx = (t: FinanceTransaction): boolean => {
@@ -678,6 +716,26 @@ export const getRawEntriesForAccount = (
       });
     });
 
+    // Accrual Settlements paid via bank (Debits 2010 Accounts Payable, Credits Bank 1010)
+    transactions.filter(t => t.purchaseType === 'AccrualSettlement' && !isCashMode(t.paymentMode)).forEach(t => {
+      const amt = safeNum(t.amount);
+      entries.push({
+        id: `txn-set-bnk-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `SET-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
+        accountCode: '1010',
+        accountName: account.name,
+        counterAccountCode: '2010',
+        counterAccountName: findAccountName('2010'),
+        particulars: `${t.description || 'Accrual Settlement Payment'}`,
+        paymentMode: t.paymentMode || 'Bank Transfer',
+        debit: 0,
+        credit: amt,
+        transactionType: 'Accrual Settlement',
+        rawItem: t
+      });
+    });
+
     // Contra: Cash in Hand deposited to Bank (Bank DEBIT, increases bank balance)
     transactions.filter(t => isCashToBankTx(t)).forEach(t => {
       const amt = safeNum(t.amount);
@@ -889,6 +947,46 @@ export const getRawEntriesForAccount = (
         debit: 0,
         credit: amt,
         transactionType: 'Capital Asset Purchase',
+        rawItem: t
+      });
+    });
+
+    // Security Deposits paid via cash
+    transactions.filter(t => isDepositTx(t) && isCashMode(t.paymentMode)).forEach(t => {
+      const amt = safeNum(t.amount);
+      entries.push({
+        id: `txn-dep-csh-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `DEP-CSH-${t.id ? t.id.slice(-6).toUpperCase() : 'SEC'}`,
+        accountCode: '1020',
+        accountName: account.name,
+        counterAccountCode: '1300',
+        counterAccountName: 'Security Deposits Paid',
+        particulars: `Security Deposit Paid (Cash): ${t.depositDetails?.depositCategory || t.category} (${t.depositDetails?.payeeName || t.description || 'Landlord/Authority'})`,
+        paymentMode: t.paymentMode || 'Cash',
+        debit: 0,
+        credit: amt,
+        transactionType: 'Security Deposit',
+        rawItem: t
+      });
+    });
+
+    // Accrual Settlements paid via cash (Debits 2010 Accounts Payable, Credits Petty Cash 1020)
+    transactions.filter(t => t.purchaseType === 'AccrualSettlement' && isCashMode(t.paymentMode)).forEach(t => {
+      const amt = safeNum(t.amount);
+      entries.push({
+        id: `txn-set-csh-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `SET-CSH-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
+        accountCode: '1020',
+        accountName: account.name,
+        counterAccountCode: '2010',
+        counterAccountName: findAccountName('2010'),
+        particulars: `Petty Cash Accrual Settlement: ${t.description || t.category}`,
+        paymentMode: t.paymentMode || 'Cash',
+        debit: 0,
+        credit: amt,
+        transactionType: 'Accrual Settlement',
         rawItem: t
       });
     });
