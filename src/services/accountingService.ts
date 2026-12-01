@@ -2,6 +2,7 @@ import { collection, doc, getDocs, setDoc, updateDoc, addDoc, deleteDoc, query, 
 import { db } from '../firebase';
 import { StaffSalary, SalaryPaymentRecord, AccruedExpense, AccrualSettlementRecord, CustomCategory, FinanceTransaction } from '../types';
 import { logActivity, removeUndefinedFields, addTransaction, deleteTransaction, updateTransaction } from './api';
+import { resolveAccrualLiabilityCode } from './ledgerService';
 
 const STORAGE_SALARIES_KEY = 'little_buds_staff_salaries_v1';
 const STORAGE_ACCRUALS_KEY = 'little_buds_accruals_v1';
@@ -411,7 +412,12 @@ export const addAccruedExpense = async (
       console.warn('Failed to add immediate purchase transaction:', err);
     }
   } else {
-    // Credit Purchase / Accrual Entry: Debit Expense (5xxx), Credit Accounts Payable (2010) — ZERO immediate cash outflow
+    // Credit Purchase / Accrual Entry: Debit Expense (5xxx), Credit Current Liability (2010/2030/2040) — ZERO immediate cash outflow
+    const resolvedLiabilityCode = resolveAccrualLiabilityCode({
+      liabilityAccountCode: accrualData.liabilityAccountCode,
+      category: accrualData.category,
+      expenseAccountCode: accrualData.expenseAccountCode
+    });
     try {
       const txPayload: Omit<FinanceTransaction, 'id'> = {
         date: purchaseDate,
@@ -424,7 +430,7 @@ export const addAccruedExpense = async (
           accrualData.description?.trim() ||
           `Purchase Bill (Payable): ${accrualData.category} from ${accrualData.vendorOrRecipient}${accrualData.invoiceNumber ? ` (Bill #${accrualData.invoiceNumber})` : ''} (Due: ${accrualData.dueDate})`,
         ledgerAccountCode: accrualData.expenseAccountCode || '5020',
-        contraAccountCode: accrualData.liabilityAccountCode || '2010',
+        contraAccountCode: resolvedLiabilityCode,
         accrualDetails: {
           vendorOrRecipient: accrualData.vendorOrRecipient,
           incurredDate: purchaseDate,
@@ -457,8 +463,15 @@ export const addAccruedExpense = async (
       }]
     : [];
 
+  const finalLiabilityCode = resolveAccrualLiabilityCode({
+    liabilityAccountCode: accrualData.liabilityAccountCode,
+    category: accrualData.category,
+    expenseAccountCode: accrualData.expenseAccountCode
+  });
+
   const payload: Omit<AccruedExpense, 'id'> = removeUndefinedFields({
     ...accrualData,
+    liabilityAccountCode: finalLiabilityCode,
     purchaseMode: isImmediatePaid ? 'Immediate' : 'Credit',
     amount,
     amountPaid: isImmediatePaid ? amount : 0,
@@ -513,9 +526,14 @@ export const settleAccrual = async (
   let transactionId: string | undefined;
 
   // Purchase Payment / Accrual Settlement:
-  // Debit 2010 (Accounts Payable) to reduce liability
+  // Debit Current Liability (2010/2030/2040) to reduce liability
   // Credit Bank/Cash (1010/1020) for actual cash outflow
   // CRITICAL: Marked as purchaseType: 'AccrualSettlement' so P&L is NOT hit twice!
+  const resolvedSettlementLiabilityCode = resolveAccrualLiabilityCode({
+    liabilityAccountCode: target.liabilityAccountCode,
+    category: target.category,
+    expenseAccountCode: target.expenseAccountCode
+  });
   try {
     const txPayload: Omit<FinanceTransaction, 'id'> = {
       date: settlement.paymentDate || new Date().toISOString().split('T')[0],
@@ -529,7 +547,7 @@ export const settleAccrual = async (
         `Vendor Payment: ${target.vendorOrRecipient} - ${target.category} (Bill #${target.invoiceNumber || accrualId.slice(-6).toUpperCase()})${
           settlement.referenceNumber ? ` [Ref: ${settlement.referenceNumber}]` : ''
         }`,
-      ledgerAccountCode: target.liabilityAccountCode || '2010',
+      ledgerAccountCode: resolvedSettlementLiabilityCode,
       contraAccountCode: settlement.paymentMode?.toLowerCase().includes('cash') ? '1020' : '1010',
       accrualDetails: {
         accrualId,

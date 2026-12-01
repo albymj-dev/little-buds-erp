@@ -12,7 +12,8 @@ import {
   isExpenseTx,
   isIncomeTx,
   calculateAssetDepreciationBreakdown,
-  getIndianFYInfo
+  getIndianFYInfo,
+  resolveAccrualLiabilityCode
 } from './ledgerService';
 
 export interface LiquidBalancesStats {
@@ -168,6 +169,17 @@ export const DEFAULT_CHART_OF_ACCOUNTS: Omit<ChartOfAccountItem, 'id'>[] = [
     description: 'Salaries and professional care allowances earned by educators and care staff awaiting payout',
     isSystem: true,
     isActive: true
+  },
+  {
+    code: '2040',
+    name: 'Accrued Rent & Premises Payable',
+    type: 'Liability',
+    subtype: 'Current Liability',
+    normalBalance: 'Credit',
+    description: 'Unpaid monthly centre rent and premises lease obligations accrued under Current Liabilities',
+    isSystem: true,
+    isActive: true,
+    linkedCategory: 'Rent & Premises'
   },
   {
     code: '2500',
@@ -732,9 +744,23 @@ export const calculateAccountLedgerBalances = (
     }
   });
 
-  // 2010 - Accounts Payable (Accrued Vendor Liabilities)
-  const accrualTxs = transactions.filter(t => t.purchaseType === 'Accrual' && (t.contraAccountCode || '2010') === '2010');
-  const settlementTxs = transactions.filter(t => t.purchaseType === 'AccrualSettlement' && (t.ledgerAccountCode || '2010') === '2010');
+  // 2010 - Accounts Payable (Accrued Vendor Liabilities, excluding Rent #2040 & Salaries #2030)
+  const accrualTxs = transactions.filter(t =>
+    t.purchaseType === 'Accrual' &&
+    resolveAccrualLiabilityCode({
+      liabilityAccountCode: t.contraAccountCode,
+      category: t.category,
+      expenseAccountCode: t.ledgerAccountCode
+    }) === '2010'
+  );
+  const settlementTxs = transactions.filter(t =>
+    t.purchaseType === 'AccrualSettlement' &&
+    resolveAccrualLiabilityCode({
+      liabilityAccountCode: t.ledgerAccountCode,
+      category: t.category,
+      description: t.description
+    }) === '2010'
+  );
   const totalAccrued = accrualTxs.reduce((sum, t) => sum + (t.amount || 0), 0);
   const totalSettled = settlementTxs.reduce((sum, t) => sum + (t.amount || 0), 0);
   const outstandingPayables = Math.max(0, totalAccrued - totalSettled);
@@ -767,6 +793,34 @@ export const calculateAccountLedgerBalances = (
     result['2030'].creditTotal = totalSalaryAccrued;
     result['2030'].debitTotal = totalSalarySettled;
     result['2030'].entryCount = salaryAccrualTxs.length + salarySettlementTxs.length + legacySalaryTxsWithDue.length;
+  }
+
+  // 2040 - Accrued Rent & Premises Payable (Current Liability)
+  const rentAccrualTxs = transactions.filter(t =>
+    t.purchaseType === 'Accrual' &&
+    resolveAccrualLiabilityCode({
+      liabilityAccountCode: t.contraAccountCode,
+      category: t.category,
+      expenseAccountCode: t.ledgerAccountCode
+    }) === '2040'
+  );
+  const rentSettlementTxs = transactions.filter(t =>
+    t.purchaseType === 'AccrualSettlement' &&
+    resolveAccrualLiabilityCode({
+      liabilityAccountCode: t.ledgerAccountCode,
+      category: t.category,
+      description: t.description
+    }) === '2040'
+  );
+  const totalRentAccrued = rentAccrualTxs.reduce((sum, t) => sum + (t.amount || 0), 0);
+  const totalRentSettled = rentSettlementTxs.reduce((sum, t) => sum + (t.amount || 0), 0);
+  const outstandingRent = Math.max(0, totalRentAccrued - totalRentSettled);
+
+  if (result['2040']) {
+    result['2040'].balance = outstandingRent;
+    result['2040'].creditTotal = totalRentAccrued;
+    result['2040'].debitTotal = totalRentSettled;
+    result['2040'].entryCount = rentAccrualTxs.length + rentSettlementTxs.length;
   }
 
   // 5000 Expenses: map transactions (strictly excludes contra transfers, settlements, cash deposits, cash withdrawals)

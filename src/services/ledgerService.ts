@@ -35,6 +35,38 @@ export const getFeeAssignmentDate = (fee: Pick<Fee, 'issueDate' | 'dueDate' | 'c
   return '';
 };
 
+// Identify rent & premises accruals so both newly recorded and legacy rent accruals map to Liability #2040
+export const isRentCategoryOrLedger = (
+  category?: string,
+  expenseAccountCode?: string,
+  description?: string
+): boolean => {
+  if (expenseAccountCode === '5020') return true;
+  const cat = (category || '').toLowerCase();
+  if (cat.includes('rent') || cat.includes('premises') || cat.includes('lease')) return true;
+  if (description) {
+    const desc = description.toLowerCase();
+    if (desc.includes('rent & premises') || desc.includes('rent payable') || desc.includes('monthly rent') || desc.includes('centre rent')) {
+      return true;
+    }
+  }
+  return false;
+};
+
+export const resolveAccrualLiabilityCode = (params: {
+  liabilityAccountCode?: string;
+  category?: string;
+  expenseAccountCode?: string;
+  description?: string;
+}): string => {
+  const explicit = params.liabilityAccountCode?.trim();
+  if (explicit === '2040') return '2040';
+  if ((!explicit || explicit === '2010') && isRentCategoryOrLedger(params.category, params.expenseAccountCode, params.description)) {
+    return '2040';
+  }
+  return explicit || '2010';
+};
+
 const getFeeRevenueAccount = (f: Fee): { code: '4010' | '4020' | '4030'; name: string } => {
   const typeLower = (f.type || '').toLowerCase();
   const customLower = (f.customTypeName || '').toLowerCase();
@@ -759,10 +791,14 @@ export const getRawEntriesForAccount = (
       });
     });
 
-    // Accrual / Purchase Payable Settlements paid via bank (Debits 2010/2030, Credits Bank 1010)
+    // Accrual / Purchase Payable Settlements paid via bank (Debits 2010/2030/2040, Credits Bank 1010)
     transactions.filter(t => t.purchaseType === 'AccrualSettlement' && !isCashMode(t.paymentMode)).forEach(t => {
       const amt = safeNum(t.amount);
-      const liabCode = t.ledgerAccountCode || '2010';
+      const liabCode = resolveAccrualLiabilityCode({
+        liabilityAccountCode: t.ledgerAccountCode,
+        category: t.category,
+        description: t.description
+      });
       entries.push({
         id: `txn-set-bnk-${t.id || Math.random()}`,
         date: t.date,
@@ -1043,10 +1079,14 @@ export const getRawEntriesForAccount = (
       });
     });
 
-    // Accrual / Payable Settlements paid via cash (Debits 2010/2030, Credits Petty Cash 1020)
+    // Accrual / Payable Settlements paid via cash (Debits 2010/2030/2040, Credits Petty Cash 1020)
     transactions.filter(t => t.purchaseType === 'AccrualSettlement' && isCashMode(t.paymentMode)).forEach(t => {
       const amt = safeNum(t.amount);
-      const liabCode = t.ledgerAccountCode || '2010';
+      const liabCode = resolveAccrualLiabilityCode({
+        liabilityAccountCode: t.ledgerAccountCode,
+        category: t.category,
+        description: t.description
+      });
       entries.push({
         id: `txn-set-csh-${t.id || Math.random()}`,
         date: t.date,
@@ -1315,7 +1355,13 @@ export const getRawEntriesForAccount = (
         const isAccrualEntry = t.purchaseType === 'Accrual' || t.purchaseType === 'SalaryAccrual';
         const isCash = isCashMode(t.paymentMode);
         const counterCode = isAccrualEntry
-          ? (t.contraAccountCode || (t.purchaseType === 'SalaryAccrual' ? '2030' : '2010'))
+          ? (t.purchaseType === 'SalaryAccrual'
+              ? (t.contraAccountCode || '2030')
+              : resolveAccrualLiabilityCode({
+                  liabilityAccountCode: t.contraAccountCode,
+                  category: t.category,
+                  expenseAccountCode: targetCode
+                }))
           : (isCash ? '1020' : '1010');
         entries.push({
           id: `exp-${code}-${t.id || Math.random()}`,
@@ -1350,10 +1396,17 @@ export const getRawEntriesForAccount = (
   // 12. ACCOUNTS PAYABLE / ACCRUED EXPENSES (2010)
   // ----------------------------------------------------
   else if (code === '2010') {
-    // A. Accrual / Credit Purchase Created (Credit 2010 to record liability)
-    transactions.filter(t => t.purchaseType === 'Accrual' && (t.contraAccountCode || '2010') === '2010').forEach(t => {
+    // A. Accrual / Credit Purchase Created (Credit 2010 to record liability, excluding Rent #2040 and Salary #2030)
+    transactions.filter(t =>
+      t.purchaseType === 'Accrual' &&
+      resolveAccrualLiabilityCode({
+        liabilityAccountCode: t.contraAccountCode,
+        category: t.category,
+        expenseAccountCode: t.ledgerAccountCode
+      }) === '2010'
+    ).forEach(t => {
       const amt = safeNum(t.amount);
-      const expenseCode = t.ledgerAccountCode || EXPENSE_CATEGORY_TO_CODE[t.category] || '5020';
+      const expenseCode = t.ledgerAccountCode || EXPENSE_CATEGORY_TO_CODE[t.category] || '5040';
       entries.push({
         id: `acc-cr-${t.id || Math.random()}`,
         date: t.date,
@@ -1372,7 +1425,14 @@ export const getRawEntriesForAccount = (
     });
 
     // B. Payable Settled (Debit 2010 to reduce/extinguish liability)
-    transactions.filter(t => t.purchaseType === 'AccrualSettlement' && (t.ledgerAccountCode || '2010') === '2010').forEach(t => {
+    transactions.filter(t =>
+      t.purchaseType === 'AccrualSettlement' &&
+      resolveAccrualLiabilityCode({
+        liabilityAccountCode: t.ledgerAccountCode,
+        category: t.category,
+        description: t.description
+      }) === '2010'
+    ).forEach(t => {
       const amt = safeNum(t.amount);
       const isCash = isCashMode(t.paymentMode);
       const bankCode = isCash ? '1020' : '1010';
@@ -1463,6 +1523,68 @@ export const getRawEntriesForAccount = (
         debit: 0,
         credit: balDue,
         transactionType: 'Salary Accrual',
+        rawItem: t
+      });
+    });
+  }
+
+  // ----------------------------------------------------
+  // 13B. ACCRUED RENT & PREMISES PAYABLE (2040)
+  // ----------------------------------------------------
+  else if (code === '2040') {
+    // A. Rent Accruals Recognized (Credit 2040 to record current liability)
+    transactions.filter(t =>
+      t.purchaseType === 'Accrual' &&
+      resolveAccrualLiabilityCode({
+        liabilityAccountCode: t.contraAccountCode,
+        category: t.category,
+        expenseAccountCode: t.ledgerAccountCode
+      }) === '2040'
+    ).forEach(t => {
+      const amt = safeNum(t.amount);
+      const expCode = t.ledgerAccountCode || '5020';
+      entries.push({
+        id: `rent-acc-cr-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `RENT-ACC-${t.id ? t.id.slice(-6).toUpperCase() : 'ACC'}`,
+        accountCode: '2040',
+        accountName: account.name,
+        counterAccountCode: expCode,
+        counterAccountName: findAccountName(expCode),
+        particulars: `Accrued Rent Recorded: ${t.description || t.category} [${t.accrualDetails?.vendorOrRecipient || 'Landlord'}]`,
+        paymentMode: 'Rent Accrual (Unpaid)',
+        debit: 0,
+        credit: amt,
+        transactionType: 'Accrued Rent Recognized',
+        rawItem: t
+      });
+    });
+
+    // B. Accrued Rent Paid / Settled (Debit 2040 to reduce liability)
+    transactions.filter(t =>
+      t.purchaseType === 'AccrualSettlement' &&
+      resolveAccrualLiabilityCode({
+        liabilityAccountCode: t.ledgerAccountCode,
+        category: t.category,
+        description: t.description
+      }) === '2040'
+    ).forEach(t => {
+      const amt = safeNum(t.amount);
+      const isCash = isCashMode(t.paymentMode);
+      const bankCode = isCash ? '1020' : '1010';
+      entries.push({
+        id: `rent-set-dr-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `RENT-PAY-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
+        accountCode: '2040',
+        accountName: account.name,
+        counterAccountCode: bankCode,
+        counterAccountName: findAccountName(bankCode),
+        particulars: `Rent Payable Settlement: ${t.description || t.category}`,
+        paymentMode: t.paymentMode || 'Bank Transfer',
+        debit: amt,
+        credit: 0,
+        transactionType: 'Rent Payment Settlement',
         rawItem: t
       });
     });

@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { AccruedExpense, AccrualSettlementRecord, ChartOfAccountItem, CustomCategory } from '../types';
 import { addAccruedExpense, settleAccrual, deleteAccruedExpense } from '../services/accountingService';
-import { EXPENSE_CATEGORY_TO_CODE } from '../services/ledgerService';
+import { EXPENSE_CATEGORY_TO_CODE, isRentCategoryOrLedger, resolveAccrualLiabilityCode } from '../services/ledgerService';
 import { formatDate } from '../utils/dateUtils';
 import { format } from 'date-fns';
 
@@ -35,7 +35,7 @@ interface PurchasePaymentManagerProps {
 // Complete unified list of ALL expense categories including Salary & Bank Charges
 export const ALL_PURCHASE_AND_ACCRUAL_CATEGORIES: { name: string; ledgerCode: string; liabilityCode: string }[] = [
   { name: 'Salaries', ledgerCode: '5010', liabilityCode: '2030' },
-  { name: 'Rent & Premises', ledgerCode: '5020', liabilityCode: '2010' },
+  { name: 'Rent & Premises', ledgerCode: '5020', liabilityCode: '2040' },
   { name: 'Utilities & Electricity', ledgerCode: '5030', liabilityCode: '2010' },
   { name: 'Learning Consumables, Toys & Craft Materials', ledgerCode: '5040', liabilityCode: '2010' },
   { name: 'Office & Printing Supplies', ledgerCode: '5040', liabilityCode: '2010' },
@@ -102,7 +102,7 @@ export const PurchasePaymentManager: React.FC<PurchasePaymentManagerProps> = ({
     vendorOrRecipient: '',
     description: '',
     expenseAccountCode: '5020',
-    liabilityAccountCode: '2010',
+    liabilityAccountCode: '2040',
     invoiceNumber: '',
     paymentMode: PAYMENT_MODES[0],
     referenceNumber: ''
@@ -141,7 +141,8 @@ export const PurchasePaymentManager: React.FC<PurchasePaymentManagerProps> = ({
       newPurchase.expenseAccountCode;
     const isSalaryCat =
       catName.toLowerCase().includes('salar') || mappedExp === '5010';
-    const mappedLiab = known?.liabilityCode || (isSalaryCat ? '2030' : '2010');
+    const isRentCat = isRentCategoryOrLedger(catName, mappedExp);
+    const mappedLiab = known?.liabilityCode || (isSalaryCat ? '2030' : (isRentCat ? '2040' : '2010'));
 
     setNewPurchase(prev => ({
       ...prev,
@@ -257,7 +258,7 @@ export const PurchasePaymentManager: React.FC<PurchasePaymentManagerProps> = ({
         vendorOrRecipient: '',
         description: '',
         expenseAccountCode: '5020',
-        liabilityAccountCode: '2010',
+        liabilityAccountCode: '2040',
         invoiceNumber: '',
         paymentMode: PAYMENT_MODES[0],
         referenceNumber: ''
@@ -411,7 +412,7 @@ export const PurchasePaymentManager: React.FC<PurchasePaymentManagerProps> = ({
           <div className="mt-1.5 text-2xl font-extrabold text-amber-900 font-mono tabular-nums">
             {formatINR(kpis.outstandingPayables)}
           </div>
-          <p className="text-[11px] text-amber-700 mt-1">Open balance in Liabilities (#2010 / #2030)</p>
+          <p className="text-[11px] text-amber-700 mt-1">Open balance in Current Liabilities (#2010 / #2030 / #2040)</p>
         </div>
 
         <div className="bg-white rounded-xl border border-rose-200 p-4">
@@ -541,7 +542,11 @@ export const PurchasePaymentManager: React.FC<PurchasePaymentManagerProps> = ({
                             Dr #{bill.expenseAccountCode || '5020'} / Cr #
                             {bill.purchaseMode === 'Immediate'
                               ? (bill.paymentMode?.toLowerCase().includes('cash') ? '1020' : '1010')
-                              : (bill.liabilityAccountCode || '2010')}
+                              : resolveAccrualLiabilityCode({
+                                  liabilityAccountCode: bill.liabilityAccountCode,
+                                  category: bill.category,
+                                  expenseAccountCode: bill.expenseAccountCode
+                                })}
                           </div>
                         </td>
                         <td className="py-3 px-3 text-stone-600 font-mono tabular-nums whitespace-nowrap">
@@ -936,9 +941,10 @@ export const PurchasePaymentManager: React.FC<PurchasePaymentManagerProps> = ({
                         className="w-full px-2.5 py-1.5 border border-stone-300 rounded-lg text-xs bg-white font-medium"
                       >
                         <option value="2010">2010 - Accounts Payable (Vendors &amp; Suppliers)</option>
+                        <option value="2040">2040 - Accrued Rent &amp; Premises Payable</option>
                         <option value="2030">2030 - Accrued Staff Salaries &amp; Caregiver Fees</option>
                         {accounts
-                          .filter(a => a.type === 'Liability' && !['2010', '2030'].includes(a.code))
+                          .filter(a => a.type === 'Liability' && !['2010', '2030', '2040'].includes(a.code))
                           .map(a => (
                             <option key={a.code} value={a.code}>
                               {a.code} - {a.name}

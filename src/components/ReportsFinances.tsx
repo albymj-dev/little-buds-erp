@@ -57,7 +57,8 @@ import {
   calculateAssetDepreciationBreakdown,
   getIndianFYInfo,
   EXPENSE_CATEGORY_TO_CODE,
-  getFeeAssignmentDate
+  getFeeAssignmentDate,
+  resolveAccrualLiabilityCode
 } from '../services/ledgerService';
 
 const COLORS = ['#4f46e5', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'];
@@ -1574,7 +1575,7 @@ const ReportsFinances = () => {
     // Total Assets = Current Assets + Net Fixed Assets (Cost less Accumulated Depreciation)
     const totalAssets = currentAssets + netFixedAssets;
     
-    // Current Liabilities from pending Accruals (2010) and Accrued Staff Salaries (2030) up to endDate
+    // Current Liabilities from pending Accruals (2010), Accrued Rent (2040), Accrued Staff Salaries (2030) & Other Current Liabilities up to endDate
     const getAccrualBalanceAsOf = (a: AccruedExpense) => {
       const aDate = a.incurredDate || (a.createdAt ? a.createdAt.split('T')[0] : '');
       if (aDate && aDate > endDate) return 0;
@@ -1587,8 +1588,19 @@ const ReportsFinances = () => {
       return Math.max(0, safeNum(a.amount) - settledUpToEnd);
     };
 
+    const getResolvedLiabCode = (a: AccruedExpense) =>
+      resolveAccrualLiabilityCode({
+        liabilityAccountCode: a.liabilityAccountCode,
+        category: a.category,
+        expenseAccountCode: a.expenseAccountCode
+      });
+
     const accountsPayable = accrualsList
-      .filter(a => (a.liabilityAccountCode || '2010') === '2010')
+      .filter(a => getResolvedLiabCode(a) === '2010')
+      .reduce((sum, a) => sum + getAccrualBalanceAsOf(a), 0);
+
+    const accruedRent = accrualsList
+      .filter(a => getResolvedLiabCode(a) === '2040')
       .reduce((sum, a) => sum + getAccrualBalanceAsOf(a), 0);
 
     const accruedSalariesFromPayroll = salariesList
@@ -1604,12 +1616,16 @@ const ReportsFinances = () => {
       }, 0);
 
     const accruedSalariesFromAccruals = accrualsList
-      .filter(a => a.liabilityAccountCode === '2030')
+      .filter(a => getResolvedLiabCode(a) === '2030')
       .reduce((sum, a) => sum + getAccrualBalanceAsOf(a), 0);
 
     const accruedSalaries = accruedSalariesFromPayroll + accruedSalariesFromAccruals;
 
-    const liabilities = accountsPayable + accruedSalaries; // Current liabilities
+    const otherCurrentLiabilities = accrualsList
+      .filter(a => !['2010', '2030', '2040'].includes(getResolvedLiabCode(a)))
+      .reduce((sum, a) => sum + getAccrualBalanceAsOf(a), 0);
+
+    const liabilities = accountsPayable + accruedRent + accruedSalaries + otherCurrentLiabilities; // Current liabilities
     const equity = totalAssets - liabilities; // Assets = Liabilities + Equity
     const operatingSurplus = (currentAssets + totalFixedAssets) - liabilities - totalPartnerCapital;
     // Net profit is part of Equity instead of operating profit (after deducting accumulated depreciation)
@@ -1639,7 +1655,9 @@ const ReportsFinances = () => {
       totalAssets, 
       liabilities, 
       accountsPayable,
+      accruedRent,
       accruedSalaries,
+      otherCurrentLiabilities,
       equity,
       totalPartnerCapital,
       partnerCapitalByName,
@@ -2094,7 +2112,7 @@ const ReportsFinances = () => {
       { name: 'Less: Accumulated Depreciation', cat: 'Contra-Asset (Account 1600)', val: -bs.totalAccumulatedDepreciation, note: 'All-time cumulative amortized value', isCurrency: true },
       { name: 'Net Fixed Capital Assets', cat: 'Fixed Assets (Net Book Value)', val: bs.netFixedAssets, note: 'Depreciated carrying value on balance sheet', isCurrency: true, isHighlight: true },
       { name: 'TOTAL BALANCE SHEET ASSETS', cat: 'Total Centre Assets', val: bs.totalAssets, note: 'Current Assets + Net Fixed Assets', isCurrency: true, isTotal: true },
-      { name: 'Current Liabilities (Payables & Accruals)', cat: 'Current Liabilities (Account 2000)', val: bs.liabilities, note: 'Unsettled vendor accruals & unpaid staff salaries', isCurrency: true },
+      { name: 'Current Liabilities (Payables & Accruals)', cat: 'Current Liabilities (Account 2000)', val: bs.liabilities, note: 'Unsettled vendor accruals, accrued rent & unpaid staff salaries', isCurrency: true },
       { name: 'Total Partner Capital Invested', cat: 'Equity (Account 3010)', val: bs.totalPartnerCapital, note: `${Object.keys(bs.partnerCapitalByName).length} Active Partners`, isCurrency: true },
       { name: 'Net Profit & Retained Surplus', cat: 'Equity (Account 3020)', val: bs.netProfit, note: 'Cumulative Net Profit after deducting YTD accumulated depreciation', isCurrency: true, isHighlight: true },
       { name: 'TOTAL LIABILITIES & EQUITY', cat: 'Double-Entry Balanced Total', val: bs.liabilities + bs.equity, note: 'Verified balanced: Assets = Liabilities + Capital + Net Profit', isCurrency: true, isTotal: true }
@@ -2380,13 +2398,17 @@ const ReportsFinances = () => {
     wsBs.addRow([]);
 
     // 3. Liabilities
-    const rLiabH = wsBs.addRow(['3. CURRENT LIABILITIES', 'ACCOUNTS PAYABLE & ACCRUED SALARIES', '']);
+    const rLiabH = wsBs.addRow(['3. CURRENT LIABILITIES', 'ACCOUNTS PAYABLE, ACCRUED RENT & ACCRUED SALARIES', '']);
     styleSectionHeaderRow(rLiabH, 3, '3. CURRENT LIABILITIES & ACCRUED OBLIGATIONS', 'FFFDF4FF', 'FF86198F');
 
     const liabItems = [
       { code: 'Liability #2010', name: 'Accounts Payable (Unsettled Accrued Expenses & Overheads)', amt: bs.accountsPayable },
+      { code: 'Liability #2040', name: 'Accrued Rent & Premises Payable (Unpaid Rent Obligations)', amt: bs.accruedRent },
       { code: 'Liability #2030', name: 'Accrued Staff Salaries (Unpaid Payroll Obligations)', amt: bs.accruedSalaries }
     ];
+    if (bs.otherCurrentLiabilities > 0) {
+      liabItems.push({ code: 'Liability #20xx', name: 'Other Accrued Current Liabilities', amt: bs.otherCurrentLiabilities });
+    }
     liabItems.forEach(i => {
       const r = wsBs.addRow([i.code, i.name, i.amt]);
       styleDataRow(r, 3, bsRowIdx++ % 2 === 0);
@@ -5997,12 +6019,12 @@ const ReportsFinances = () => {
                   </div>
 
                   <div className="space-y-6">
-                    {/* Liabilities */}
+                    {/* Current Liabilities */}
                     <div className="bg-white rounded-lg p-4 border border-gray-200/80 shadow-xs">
                       <div className="flex items-center justify-between mb-3 border-b border-gray-100 pb-2">
                         <h4 className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
                           <Scale className="w-3.5 h-3.5 text-amber-600" />
-                          1. Liabilities
+                          1. Current Liabilities
                         </h4>
                         <span className="text-xs font-bold text-gray-900 font-mono">
                           ₹{bs.liabilities.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -6014,7 +6036,7 @@ const ReportsFinances = () => {
                           <tr className="hover:bg-gray-50 transition-colors">
                             <td className="py-2.5 px-2 text-gray-700">
                               <span className="font-medium text-xs sm:text-sm text-gray-800">Accounts Payable (Unsettled Accruals #2010)</span>
-                              <p className="text-[11px] text-gray-400">Vendor accruals & unsettled operating obligations</p>
+                              <p className="text-[11px] text-gray-400">Vendor accruals &amp; unsettled operating obligations</p>
                             </td>
                             <td className="py-2.5 px-2 text-right font-mono font-medium text-gray-900 tabular-nums">
                               ₹{bs.accountsPayable.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -6022,15 +6044,35 @@ const ReportsFinances = () => {
                           </tr>
                           <tr className="hover:bg-gray-50 transition-colors">
                             <td className="py-2.5 px-2 text-gray-700">
+                              <span className="font-medium text-xs sm:text-sm text-gray-800">Accrued Rent &amp; Premises Payable (#2040)</span>
+                              <p className="text-[11px] text-gray-400">Unpaid centre rent &amp; premises lease accruals</p>
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono font-medium text-gray-900 tabular-nums">
+                              ₹{bs.accruedRent.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                          </tr>
+                          <tr className="hover:bg-gray-50 transition-colors">
+                            <td className="py-2.5 px-2 text-gray-700">
                               <span className="font-medium text-xs sm:text-sm text-gray-800">Accrued Staff Salaries (#2030)</span>
-                              <p className="text-[11px] text-gray-400">Unpaid payroll & staff salary balances</p>
+                              <p className="text-[11px] text-gray-400">Unpaid payroll &amp; staff salary balances</p>
                             </td>
                             <td className="py-2.5 px-2 text-right font-mono font-medium text-gray-900 tabular-nums">
                               ₹{bs.accruedSalaries.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                             </td>
                           </tr>
+                          {bs.otherCurrentLiabilities > 0 && (
+                            <tr className="hover:bg-gray-50 transition-colors">
+                              <td className="py-2.5 px-2 text-gray-700">
+                                <span className="font-medium text-xs sm:text-sm text-gray-800">Other Accrued Current Liabilities</span>
+                                <p className="text-[11px] text-gray-400">Custom current liability accruals awaiting settlement</p>
+                              </td>
+                              <td className="py-2.5 px-2 text-right font-mono font-medium text-gray-900 tabular-nums">
+                                ₹{bs.otherCurrentLiabilities.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          )}
                           <tr className="bg-gray-100/90 font-bold text-xs text-gray-900">
-                            <td className="py-2 px-2">Total Liabilities</td>
+                            <td className="py-2 px-2">Total Current Liabilities</td>
                             <td className="py-2 px-2 text-right font-mono tabular-nums">
                               ₹{bs.liabilities.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                             </td>
