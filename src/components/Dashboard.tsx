@@ -45,7 +45,9 @@ const Dashboard = () => {
           getAttendanceByDate(format(new Date(), 'yyyy-MM-dd')),
         ]);
 
-        const pendingFees = fees.filter(f => f.status === 'Pending' || f.status === 'Overdue').reduce((acc, curr) => acc + (curr.amount - curr.amountPaid), 0);
+        const pendingFees = fees
+          .filter(f => f.status !== 'Paid')
+          .reduce((acc, curr) => acc + Math.max(0, (Number(curr.amount) || 0) - (Number(curr.amountPaid) || 0)), 0);
         const presentToday = attendance.filter(a => a.status === 'Present').length;
 
         setStudents(studentsData);

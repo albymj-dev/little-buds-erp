@@ -172,6 +172,7 @@ const FeeManagement = () => {
   const [customAmount, setCustomAmount] = useState<number>(1500);
 
   // Shared fee fields
+  const [feeAssignDate, setFeeAssignDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [feeDueDate, setFeeDueDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [feePaymentMode, setFeePaymentMode] = useState<string>('Bank Transfer');
   const [feeNotes, setFeeNotes] = useState<string>('');
@@ -312,6 +313,7 @@ const FeeManagement = () => {
       units,
       amount: finalAmount,
       amountPaid: 0,
+      issueDate: feeAssignDate,
       dueDate: feeDueDate,
       status: 'Pending',
       paymentMode: feePaymentMode,
@@ -1143,8 +1145,22 @@ const FeeManagement = () => {
               </p>
             </div>
 
-            {/* Step 5: Due Date, Payment Channel & Final Amount Review */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
+            {/* Step 5: Assignment Date, Due Date, Payment Channel & Final Amount Review */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-1">
+              <div>
+                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
+                  Assignment Date *
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={feeAssignDate}
+                  onChange={e => setFeeAssignDate(e.target.value)}
+                  className="w-full rounded-xl border border-stone-300 py-2 px-3 text-sm focus:border-[#74B72E] focus:ring-[#74B72E] bg-white"
+                />
+                <p className="text-[10px] text-stone-500 mt-0.5">Used for P&amp;L &amp; revenue reports</p>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
                   Payment Due Date *
@@ -1299,7 +1315,7 @@ const FeeManagement = () => {
                       Amount
                     </th>
                     <th className="px-3 py-3.5 text-left text-xs font-bold text-stone-700 uppercase tracking-wider">
-                      Due Date
+                      Assigned / Due Date
                     </th>
                     <th className="px-3 py-3.5 text-left text-xs font-bold text-stone-700 uppercase tracking-wider">
                       Status
@@ -1428,7 +1444,12 @@ const FeeManagement = () => {
                           </td>
 
                           <td className="whitespace-nowrap px-3 py-4 text-sm text-stone-500">
-                            {formatDate(fee.dueDate)}
+                            <div className="font-semibold text-stone-800">
+                              {formatDate(fee.issueDate || fee.dueDate)}
+                            </div>
+                            <div className="text-[11px] text-stone-500">
+                              Due: {formatDate(fee.dueDate)}
+                            </div>
                           </td>
 
                           <td className="whitespace-nowrap px-3 py-4 text-sm text-stone-500">

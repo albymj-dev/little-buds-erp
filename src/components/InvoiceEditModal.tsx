@@ -49,7 +49,7 @@ export const InvoiceEditModal: React.FC<Props> = ({
     if (isOpen && fee) {
       const invNum = fee.invoiceNumber || (fee.id ? `INV-${fee.id.slice(0, 8).toUpperCase()}` : `INV-${Date.now().toString().slice(-6)}`);
       setInvoiceNumber(invNum);
-      setIssueDate(toInputDate(fee.issueDate || fee.createdAt) || getTodayIso());
+      setIssueDate(toInputDate(fee.issueDate || fee.dueDate || fee.createdAt) || getTodayIso());
       setDueDate(toInputDate(fee.dueDate) || getTodayIso());
       setStatus(fee.status || 'Pending');
 
@@ -217,7 +217,7 @@ export const InvoiceEditModal: React.FC<Props> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Invoice Date</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Assignment / Invoice Date</label>
                 <input
                   type="date"
                   value={issueDate}

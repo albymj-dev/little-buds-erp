@@ -621,7 +621,7 @@ export const calculateAccountLedgerBalances = (
   // 1200 - Student Fees Receivable
   const pendingFeesTotal = fees
     .filter(f => f.status === 'Pending' || f.status === 'Overdue' || f.status === 'Partially Paid')
-    .reduce((acc, f) => acc + (f.amount - (f.amountPaid || 0)), 0);
+    .reduce((acc, f) => acc + Math.max(0, (Number(f.amount) || 0) - (Number(f.amountPaid) || 0)), 0);
   if (result['1200']) {
     result['1200'].balance = pendingFeesTotal;
     result['1200'].debitTotal = pendingFeesTotal;
@@ -689,10 +689,10 @@ export const calculateAccountLedgerBalances = (
     result['3010'].entryCount = partnerTransactions.length;
   }
 
-  // 4010, 4020, 4030 - Revenues from fees and incomes
+  // 4010, 4020, 4030 - Revenues from assigned fees (Accrual basis on assignment date)
   fees.forEach(f => {
-    const paid = f.amountPaid || 0;
-    if (paid > 0) {
+    const billed = Number(f.amount) || 0;
+    if (billed > 0) {
       const typeLower = (f.type || '').toLowerCase();
       const customLower = (f.customTypeName || '').toLowerCase();
       const isSession = f.billingBasis === 'per_session' ||
@@ -701,21 +701,22 @@ export const calculateAccountLedgerBalances = (
         typeLower.includes('speech') ||
         typeLower.includes('assessment') ||
         typeLower.includes('therapy') ||
+        typeLower.includes('ot') ||
         customLower.includes('session') ||
         customLower.includes('therapy');
       const isReg = typeLower.includes('registration') || typeLower.includes('admission');
 
       if (isSession && result['4020']) {
-        result['4020'].balance += paid;
-        result['4020'].creditTotal += paid;
+        result['4020'].balance += billed;
+        result['4020'].creditTotal += billed;
         result['4020'].entryCount += 1;
       } else if (isReg && result['4030']) {
-        result['4030'].balance += paid;
-        result['4030'].creditTotal += paid;
+        result['4030'].balance += billed;
+        result['4030'].creditTotal += billed;
         result['4030'].entryCount += 1;
       } else if (result['4010']) {
-        result['4010'].balance += paid;
-        result['4010'].creditTotal += paid;
+        result['4010'].balance += billed;
+        result['4010'].creditTotal += billed;
         result['4010'].entryCount += 1;
       }
     }

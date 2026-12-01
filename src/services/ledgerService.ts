@@ -27,6 +27,38 @@ const safeNum = (val: any): number => {
   return isNaN(n) ? 0 : n;
 };
 
+// Single source of truth for a fee's assignment date (falls back to dueDate, then createdAt)
+export const getFeeAssignmentDate = (fee: Pick<Fee, 'issueDate' | 'dueDate' | 'createdAt'>): string => {
+  if (fee.issueDate && fee.issueDate.trim()) return fee.issueDate.trim().split('T')[0];
+  if (fee.dueDate && fee.dueDate.trim()) return fee.dueDate.trim().split('T')[0];
+  if (fee.createdAt && fee.createdAt.trim()) return fee.createdAt.trim().split('T')[0];
+  return '';
+};
+
+const getFeeRevenueAccount = (f: Fee): { code: '4010' | '4020' | '4030'; name: string } => {
+  const typeLower = (f.type || '').toLowerCase();
+  const customLower = (f.customTypeName || '').toLowerCase();
+  const isSession =
+    f.billingBasis === 'per_session' ||
+    typeLower.includes('session') ||
+    typeLower.includes('special education') ||
+    typeLower.includes('speech') ||
+    typeLower.includes('assessment') ||
+    typeLower.includes('therapy') ||
+    typeLower.includes('ot') ||
+    customLower.includes('session') ||
+    customLower.includes('therapy');
+  const isReg = typeLower.includes('registration') || typeLower.includes('admission');
+
+  if (isSession) {
+    return { code: '4020', name: 'Specialized Child Care & Activity Session Fees' };
+  }
+  if (isReg) {
+    return { code: '4030', name: 'Child Admission & Registration Fees' };
+  }
+  return { code: '4010', name: 'Tuition & Child Care Revenue' };
+};
+
 // Map transaction categories to account codes
 export const EXPENSE_CATEGORY_TO_CODE: Record<string, string> = {
   'Salaries & Staff Welfare': '5010',
@@ -570,36 +602,21 @@ export const getRawEntriesForAccount = (
   // 1. BANK ACCOUNT (1010)
   // ----------------------------------------------------
   if (code === '1010') {
-    // Fee payments via digital / bank (supports multi-receipt history + legacy fallback)
+    // Fee receipts via digital / bank (cash-basis inflow on receipt date, crediting 1200 Accounts Receivable)
     fees.forEach(f => {
-      const typeLower = (f.type || '').toLowerCase();
-      const customLower = (f.customTypeName || '').toLowerCase();
-      const isSession = f.billingBasis === 'per_session' ||
-        typeLower.includes('session') ||
-        typeLower.includes('special education') ||
-        typeLower.includes('speech') ||
-        typeLower.includes('assessment') ||
-        typeLower.includes('therapy') ||
-        customLower.includes('session') ||
-        customLower.includes('therapy');
-      const isReg = typeLower.includes('registration') || typeLower.includes('admission');
-      const counterCode = isSession ? '4020' : (isReg ? '4030' : '4010');
-      const counterName = isSession
-        ? 'Specialized Child Care & Activity Session Fees'
-        : (isReg ? 'Child Admission & Registration Fees' : 'Tuition & Child Care Revenue');
-
+      const assignDate = getFeeAssignmentDate(f) || '2026-01-01';
       if (f.receiptHistory && f.receiptHistory.length > 0) {
         f.receiptHistory.forEach((rec, idx) => {
           const recAmt = safeNum(rec.amount);
           if (recAmt > 0 && !isCashMode(rec.paymentMode)) {
             entries.push({
               id: `fee-rcp-bnk-${f.id || 'f'}-${rec.receiptId || idx}`,
-              date: rec.date || f.dueDate || '2026-01-01',
+              date: rec.date || assignDate,
               voucherNumber: rec.receiptNumber || `RCP-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
               accountCode: '1010',
               accountName: account.name,
-              counterAccountCode: counterCode,
-              counterAccountName: counterName,
+              counterAccountCode: '1200',
+              counterAccountName: 'Tuition & Activity Fees Receivable',
               particulars: `Fee Receipt (${rec.receiptNumber}): ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}${rec.referenceNumber ? ` [Ref: ${rec.referenceNumber}]` : ''}`,
               paymentMode: rec.paymentMode || 'Bank / Online Transfer',
               debit: recAmt,
@@ -612,15 +629,14 @@ export const getRawEntriesForAccount = (
       } else {
         const paid = safeNum(f.amountPaid);
         if (paid > 0 && !isCashMode(f.paymentMode)) {
-          const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
           entries.push({
             id: `fee-${f.id || Math.random()}`,
-            date,
+            date: assignDate,
             voucherNumber: `FEE-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
             accountCode: '1010',
             accountName: account.name,
-            counterAccountCode: counterCode,
-            counterAccountName: counterName,
+            counterAccountCode: '1200',
+            counterAccountName: 'Tuition & Activity Fees Receivable',
             particulars: `Fee Collection: ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}${f.notes ? ` (${f.notes})` : ''}`,
             paymentMode: f.paymentMode || 'Bank / Online Transfer',
             debit: paid,
@@ -870,36 +886,21 @@ export const getRawEntriesForAccount = (
         rawItem: t
       });
     });
-    // Fee payments via physical cash (supports multi-receipt history + legacy fallback)
+    // Fee receipts via physical cash (cash-basis inflow on receipt date, crediting 1200 Accounts Receivable)
     fees.forEach(f => {
-      const typeLower = (f.type || '').toLowerCase();
-      const customLower = (f.customTypeName || '').toLowerCase();
-      const isSession = f.billingBasis === 'per_session' ||
-        typeLower.includes('session') ||
-        typeLower.includes('special education') ||
-        typeLower.includes('speech') ||
-        typeLower.includes('assessment') ||
-        typeLower.includes('therapy') ||
-        customLower.includes('session') ||
-        customLower.includes('therapy');
-      const isReg = typeLower.includes('registration') || typeLower.includes('admission');
-      const counterCode = isSession ? '4020' : (isReg ? '4030' : '4010');
-      const counterName = isSession
-        ? 'Specialized Child Care & Activity Session Fees'
-        : (isReg ? 'Child Admission & Registration Fees' : 'Tuition & Child Care Revenue');
-
+      const assignDate = getFeeAssignmentDate(f) || '2026-01-01';
       if (f.receiptHistory && f.receiptHistory.length > 0) {
         f.receiptHistory.forEach((rec, idx) => {
           const recAmt = safeNum(rec.amount);
           if (recAmt > 0 && isCashMode(rec.paymentMode)) {
             entries.push({
               id: `fee-rcp-csh-${f.id || 'f'}-${rec.receiptId || idx}`,
-              date: rec.date || f.dueDate || '2026-01-01',
+              date: rec.date || assignDate,
               voucherNumber: rec.receiptNumber || `CSH-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
               accountCode: '1020',
               accountName: account.name,
-              counterAccountCode: counterCode,
-              counterAccountName: counterName,
+              counterAccountCode: '1200',
+              counterAccountName: 'Tuition & Activity Fees Receivable',
               particulars: `Cash Fee Receipt (${rec.receiptNumber}): ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}`,
               paymentMode: 'Cash',
               debit: recAmt,
@@ -912,15 +913,14 @@ export const getRawEntriesForAccount = (
       } else {
         const paid = safeNum(f.amountPaid);
         if (paid > 0 && isCashMode(f.paymentMode)) {
-          const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
           entries.push({
             id: `fee-cash-${f.id || Math.random()}`,
-            date,
+            date: assignDate,
             voucherNumber: `CSH-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
             accountCode: '1020',
             accountName: account.name,
-            counterAccountCode: counterCode,
-            counterAccountName: counterName,
+            counterAccountCode: '1200',
+            counterAccountName: 'Tuition & Activity Fees Receivable',
             particulars: `Walk-in Cash Fee: ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}`,
             paymentMode: 'Cash',
             debit: paid,
@@ -1093,28 +1093,29 @@ export const getRawEntriesForAccount = (
     fees.forEach(f => {
       const totalAmount = safeNum(f.amount);
       const paid = safeNum(f.amountPaid);
-      const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
+      const assignDate = getFeeAssignmentDate(f) || '2026-01-01';
+      const revAccount = getFeeRevenueAccount(f);
 
-      // Debit: Fee invoiced (Accrual)
+      // Debit: Fee assigned / invoiced on Assignment Date (Accrual)
       if (totalAmount > 0) {
         entries.push({
           id: `recv-inv-${f.id || Math.random()}`,
-          date,
-          voucherNumber: `INV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEE'}`,
+          date: assignDate,
+          voucherNumber: f.invoiceNumber || `INV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEE'}`,
           accountCode: '1200',
           accountName: account.name,
-          counterAccountCode: '4010',
-          counterAccountName: 'Tuition & Care Revenue',
-          particulars: `Fee Invoiced: ${f.studentName} - ${f.type || 'Child Care Fee'} (Due: ${f.dueDate})`,
+          counterAccountCode: revAccount.code,
+          counterAccountName: revAccount.name,
+          particulars: `Fee Assigned: ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}${f.dueDate ? ` (Due: ${formatDate(f.dueDate)})` : ''}`,
           paymentMode: f.paymentMode || 'Pending',
           debit: totalAmount,
           credit: 0,
-          transactionType: 'Fee Invoiced',
+          transactionType: 'Fee Assigned',
           rawItem: f
         });
       }
 
-      // Credit: Fee collection reducing receivable (supports receiptHistory + legacy fallback)
+      // Credit: Fee collection reducing receivable on Receipt Date (supports receiptHistory + legacy fallback)
       if (f.receiptHistory && f.receiptHistory.length > 0) {
         f.receiptHistory.forEach((rec, idx) => {
           const recAmt = safeNum(rec.amount);
@@ -1122,7 +1123,7 @@ export const getRawEntriesForAccount = (
             const isCash = isCashMode(rec.paymentMode);
             entries.push({
               id: `recv-paid-${f.id || 'f'}-${rec.receiptId || idx}`,
-              date: rec.date || date,
+              date: rec.date || assignDate,
               voucherNumber: rec.receiptNumber || `REC-${f.id ? f.id.slice(-6).toUpperCase() : 'PAY'}`,
               accountCode: '1200',
               accountName: account.name,
@@ -1141,7 +1142,7 @@ export const getRawEntriesForAccount = (
         const isCash = isCashMode(f.paymentMode);
         entries.push({
           id: `recv-paid-${f.id || Math.random()}`,
-          date,
+          date: assignDate,
           voucherNumber: `REC-${f.id ? f.id.slice(-6).toUpperCase() : 'PAY'}`,
           accountCode: '1200',
           accountName: account.name,
@@ -1245,77 +1246,30 @@ export const getRawEntriesForAccount = (
   }
 
   // ----------------------------------------------------
-  // 8. REVENUE ACCOUNTS (4010, 4020, 4030)
+  // 8. REVENUE ACCOUNTS (4010, 4020, 4030) - Accrual Basis (Assigned Date)
   // ----------------------------------------------------
   else if (['4010', '4020', '4030'].includes(code)) {
     fees.forEach(f => {
-      const paid = safeNum(f.amountPaid);
-      if (paid > 0) {
-        let matches = false;
-        const typeLower = (f.type || '').toLowerCase();
-        const customLower = (f.customTypeName || '').toLowerCase();
-        const isSession = f.billingBasis === 'per_session' ||
-          typeLower.includes('session') ||
-          typeLower.includes('special education') ||
-          typeLower.includes('speech') ||
-          typeLower.includes('assessment') ||
-          typeLower.includes('therapy') ||
-          typeLower.includes('ot') ||
-          customLower.includes('session') ||
-          customLower.includes('therapy');
-        const isReg = typeLower.includes('registration') || typeLower.includes('admission');
-
-        if (code === '4020' && isSession) {
-          matches = true;
-        } else if (code === '4030' && isReg) {
-          matches = true;
-        } else if (code === '4010') {
-          // If not 4020 and not 4030, treat as general tuition revenue
-          if (!isSession && !isReg) matches = true;
-        }
-
-        if (matches) {
-          if (f.receiptHistory && f.receiptHistory.length > 0) {
-            f.receiptHistory.forEach((rec, idx) => {
-              const recAmt = safeNum(rec.amount);
-              if (recAmt > 0) {
-                const isCash = isCashMode(rec.paymentMode);
-                entries.push({
-                  id: `rev-${code}-${f.id || 'f'}-${rec.receiptId || idx}`,
-                  date: rec.date || f.dueDate || '2026-01-01',
-                  voucherNumber: rec.receiptNumber || `REV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEES'}`,
-                  accountCode: code,
-                  accountName: account.name,
-                  counterAccountCode: isCash ? '1020' : '1010',
-                  counterAccountName: isCash ? 'Petty Cash & Cash Drawer' : 'Operating Bank Account',
-                  particulars: `Fee Revenue (${rec.receiptNumber}): ${f.studentName} (${f.customTypeName || f.type || 'Child Care Fee'})`,
-                  paymentMode: rec.paymentMode || 'Bank / Online',
-                  debit: 0,
-                  credit: recAmt,
-                  transactionType: 'Revenue',
-                  rawItem: f
-                });
-              }
-            });
-          } else {
-            const isCash = isCashMode(f.paymentMode);
-            const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
-            entries.push({
-              id: `rev-${code}-${f.id || Math.random()}`,
-              date,
-              voucherNumber: `REV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEES'}`,
-              accountCode: code,
-              accountName: account.name,
-              counterAccountCode: isCash ? '1020' : '1010',
-              counterAccountName: isCash ? 'Petty Cash & Cash Drawer' : 'Operating Bank Account',
-              particulars: `Fee Revenue Earned: ${f.studentName} (${f.customTypeName || f.type || 'Child Care Fee'})`,
-              paymentMode: f.paymentMode || 'Bank / Online',
-              debit: 0,
-              credit: paid,
-              transactionType: 'Revenue',
-              rawItem: f
-            });
-          }
+      const billedAmount = safeNum(f.amount);
+      if (billedAmount > 0) {
+        const revAccount = getFeeRevenueAccount(f);
+        if (revAccount.code === code) {
+          const assignDate = getFeeAssignmentDate(f) || '2026-01-01';
+          entries.push({
+            id: `rev-${code}-${f.id || Math.random()}`,
+            date: assignDate,
+            voucherNumber: f.invoiceNumber || `INV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEES'}`,
+            accountCode: code,
+            accountName: account.name,
+            counterAccountCode: '1200',
+            counterAccountName: 'Tuition & Activity Fees Receivable',
+            particulars: `Fee Assigned: ${f.studentName} (${f.customTypeName || f.type || 'Child Care Fee'})${f.dueDate ? ` — Due: ${formatDate(f.dueDate)}` : ''}`,
+            paymentMode: f.status || 'Assigned',
+            debit: 0,
+            credit: billedAmount,
+            transactionType: 'Fee Assigned',
+            rawItem: f
+          });
         }
       }
     });

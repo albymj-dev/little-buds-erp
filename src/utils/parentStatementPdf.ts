@@ -118,7 +118,9 @@ export function formatINRSymbol(amount: number): string {
 }
 
 function getFeeDate(fee: Fee): string {
-  return fee.dueDate || fee.issueDate || (fee.createdAt ? fee.createdAt.split('T')[0] : '');
+  if (fee.issueDate && fee.issueDate.trim()) return fee.issueDate.trim().split('T')[0];
+  if (fee.dueDate && fee.dueDate.trim()) return fee.dueDate.trim().split('T')[0];
+  return fee.createdAt ? fee.createdAt.split('T')[0] : '';
 }
 
 function buildBillingMeta(fee: Fee): string {

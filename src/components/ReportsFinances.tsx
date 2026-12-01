@@ -56,7 +56,8 @@ import {
   isCashMode,
   calculateAssetDepreciationBreakdown,
   getIndianFYInfo,
-  EXPENSE_CATEGORY_TO_CODE
+  EXPENSE_CATEGORY_TO_CODE,
+  getFeeAssignmentDate
 } from '../services/ledgerService';
 
 const COLORS = ['#4f46e5', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'];
@@ -969,22 +970,14 @@ const ReportsFinances = () => {
       months[key] = { name: format(d, 'MMM'), income: 0, expense: 0, assets: 0 };
     }
     
-    // Add Fees as Income (using receiptHistory dates when present)
+    // Add Assigned Fees as Revenue based on Assignment Date (Accrual Basis)
     fees.forEach(fee => {
-      if (fee.receiptHistory && fee.receiptHistory.length > 0) {
-        fee.receiptHistory.forEach(rec => {
-          if (!rec.date) return;
-          const key = rec.date.substring(0, 7);
-          if (months[key] && rec.amount > 0) {
-            months[key].income += safeNum(rec.amount);
-          }
-        });
-        return;
-      }
-      if (!fee.dueDate) return;
-      const key = fee.dueDate.substring(0, 7);
-      if (months[key] && fee.amountPaid) {
-        months[key].income += safeNum(fee.amountPaid);
+      const assignDate = getFeeAssignmentDate(fee);
+      if (!assignDate) return;
+      const key = assignDate.substring(0, 7);
+      const billedAmount = safeNum(fee.amount);
+      if (months[key] && billedAmount > 0) {
+        months[key].income += billedAmount;
       }
     });
     
@@ -1055,9 +1048,19 @@ const ReportsFinances = () => {
       });
     });
 
-    // Also include recorded sessions from billed fees for the current month
+    // Also include recorded sessions from assigned fees for the current month (based on assignment date)
     fees
-      .filter(f => (f.billingBasis === 'per_session' || f.type?.toLowerCase().includes('session') || f.type?.toLowerCase().includes('speech') || f.type?.toLowerCase().includes('special education') || f.type?.toLowerCase().includes('assessment')) && f.dueDate && f.dueDate.startsWith(currentMonthPrefix))
+      .filter(f => {
+        const assignDate = getFeeAssignmentDate(f);
+        return (
+          (f.billingBasis === 'per_session' ||
+            f.type?.toLowerCase().includes('session') ||
+            f.type?.toLowerCase().includes('speech') ||
+            f.type?.toLowerCase().includes('special education') ||
+            f.type?.toLowerCase().includes('assessment')) &&
+          assignDate.startsWith(currentMonthPrefix)
+        );
+      })
       .forEach(f => {
         const key = f.customTypeName || f.type || 'Special Education';
         const units = safeNum(f.units) || 1;
@@ -1125,7 +1128,7 @@ const ReportsFinances = () => {
         return;
       }
 
-      const feeDate = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '');
+      const feeDate = getFeeAssignmentDate(f);
       if (cutoffDate && feeDate && feeDate > cutoffDate) return;
 
       const paid = safeNum(f.amountPaid);
@@ -1317,7 +1320,7 @@ const ReportsFinances = () => {
 
       const paid = safeNum(f.amountPaid);
       const isCash = isCashPaymentMode(f.paymentMode);
-      const feeDate = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
+      const feeDate = getFeeAssignmentDate(f) || '2026-01-01';
       if (paid > 0 && feeDate < currentMonthPrefix) {
         openingBalance += paid;
         if (isCash) openingCashBalance += paid;
@@ -1486,10 +1489,10 @@ const ReportsFinances = () => {
 
     const rp = processReceiptsAndPayments(endDate);
     
-    // Accounts Receivable from pending fees up to endDate
+    // Accounts Receivable from assigned fees up to endDate (based on assignment date)
     let accountsReceivable = 0;
     fees.forEach(f => {
-      const feeDate = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '');
+      const feeDate = getFeeAssignmentDate(f);
       if (feeDate && feeDate > endDate) return;
       let paidUpToEnd = safeNum(f.amountPaid);
       if (f.receiptHistory && f.receiptHistory.length > 0) {
@@ -1718,23 +1721,14 @@ const ReportsFinances = () => {
       return d >= start && d <= end;
     };
 
-    // Revenue in period (using receiptHistory dates when present, with legacy fallback)
+    // Revenue in period (Accrual Basis — recognized on Fee Assignment Date, not Receipt Date)
     let tuitionRevenue = 0;
     const feesByType: Record<string, number> = {};
     fees.forEach(f => {
-      const type = f.customTypeName || f.type || 'Monthly Tuition';
-      if (f.receiptHistory && f.receiptHistory.length > 0) {
-        f.receiptHistory.forEach(rec => {
-          if (inRange(rec.date) && rec.amount > 0) {
-            const amt = safeNum(rec.amount);
-            tuitionRevenue += amt;
-            feesByType[type] = (feesByType[type] || 0) + amt;
-          }
-        });
-        return;
-      }
-      if (inRange(f.dueDate) && f.amountPaid) {
-        const amt = safeNum(f.amountPaid);
+      const assignDate = getFeeAssignmentDate(f);
+      const amt = safeNum(f.amount);
+      if (inRange(assignDate) && amt > 0) {
+        const type = f.customTypeName || f.type || 'Monthly Tuition';
         tuitionRevenue += amt;
         feesByType[type] = (feesByType[type] || 0) + amt;
       }
@@ -1864,19 +1858,13 @@ const ReportsFinances = () => {
     const netProfit = operatingProfit - totalDepreciation;
     const netProfitMargin = totalRevenue > 0 ? (netProfit / totalRevenue) * 100 : 0;
 
-    // Prior Period calculations for comparison
+    // Prior Period calculations for comparison (Accrual Basis — Fee Assignment Date)
     let priorRevenue = 0;
     fees.forEach(f => {
-      if (f.receiptHistory && f.receiptHistory.length > 0) {
-        f.receiptHistory.forEach(rec => {
-          if (inRange(rec.date, priorStartDate, priorEndDate) && rec.amount > 0) {
-            priorRevenue += safeNum(rec.amount);
-          }
-        });
-        return;
-      }
-      if (inRange(f.dueDate, priorStartDate, priorEndDate) && f.amountPaid) {
-        priorRevenue += safeNum(f.amountPaid);
+      const assignDate = getFeeAssignmentDate(f);
+      const amt = safeNum(f.amount);
+      if (inRange(assignDate, priorStartDate, priorEndDate) && amt > 0) {
+        priorRevenue += amt;
       }
     });
     transactions.forEach(t => {
@@ -2091,7 +2079,7 @@ const ReportsFinances = () => {
     hSummary.getCell(3).alignment = { horizontal: 'right', vertical: 'middle' };
 
     const summaryMetrics = [
-      { name: 'Total Operating Revenue', cat: 'Income Statement (P&L)', val: pnl.totalRevenue, note: `Fee Collections: ₹${pnl.tuitionRevenue.toLocaleString('en-IN')} | Other: ₹${pnl.otherIncomeTotal.toLocaleString('en-IN')}`, isCurrency: true },
+      { name: 'Total Operating Revenue', cat: 'Income Statement (P&L)', val: pnl.totalRevenue, note: `Assigned Fees: ₹${pnl.tuitionRevenue.toLocaleString('en-IN')} | Other: ₹${pnl.otherIncomeTotal.toLocaleString('en-IN')}`, isCurrency: true },
       { name: 'Total Operating Expenses', cat: 'Income Statement (P&L)', val: pnl.totalOperatingExpenses, note: `${Object.keys(pnl.expensesByCategory).length} Active Expense Categories`, isCurrency: true },
       { name: 'Operating Profit / EBITDA', cat: 'Operational Surplus', val: pnl.operatingProfit, note: `Operating Margin: ${pnl.operatingMargin.toFixed(1)}%`, isCurrency: true, isHighlight: true },
       { name: 'Capital Asset Depreciation', cat: 'Non-Cash Amortization', val: Math.round(pnl.totalDepreciation), note: 'Straight-line pro-rata depreciation', isCurrency: true },
@@ -2153,7 +2141,7 @@ const ReportsFinances = () => {
     styleSectionHeaderRow(rRevH, 3, 'I. OPERATING REVENUES & FEE INCOMES', 'FFECFDF5', 'FF065F46');
 
     Object.entries(pnl.feesByType).forEach(([feeType, amt]) => {
-      const r = wsPnl.addRow(['Fee Collections', `Fee Revenue — ${feeType}`, amt]);
+      const r = wsPnl.addRow(['Assigned Fee Revenue', `Fee Revenue — ${feeType}`, amt]);
       styleDataRow(r, 3, pnlRowIdx++ % 2 === 0);
       r.getCell(3).numFmt = NUMBER_FORMATS.currency;
       r.getCell(3).alignment = { horizontal: 'right', vertical: 'middle' };
