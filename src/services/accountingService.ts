@@ -39,13 +39,15 @@ export const getStaffSalaries = async (): Promise<StaffSalary[]> => {
 
 export const addStaffSalary = async (
   salaryData: Omit<StaffSalary, 'id' | 'createdAt' | 'updatedAt' | 'balanceDue' | 'status'>
-): Promise<{ salaryId: string; transactionId?: string }> => {
+): Promise<{ salaryId: string; accrualTransactionId?: string; transactionId?: string }> => {
   const total = Number(salaryData.totalSalary) || 0;
   const paid = Number(salaryData.amountPaid) || 0;
+  if (total <= 0) throw new Error('Scheduled salary amount must be greater than zero');
+
   let balanceDue = 0;
   let advanceAmount = Number(salaryData.advanceAmount) || 0;
 
-  let status: StaffSalary['status'] = 'Paid';
+  let status: StaffSalary['status'] = 'Pending';
   if (paid === 0) {
     status = 'Pending';
     balanceDue = total;
@@ -61,21 +63,67 @@ export const addStaffSalary = async (
     balanceDue = 0;
   }
 
+  const todayStr = new Date().toISOString().split('T')[0];
+  const accrualDate = salaryData.accrualDate || salaryData.paymentDate || todayStr;
+  const expenseAccountCode = salaryData.ledgerAccountCode || '5010';
+  const liabilityAccountCode = salaryData.liabilityAccountCode || '2030';
+
+  let accrualTransactionId: string | undefined;
   let transactionId: string | undefined;
 
-  // If money was paid (fully, partially, or advance), record accounting expense transaction
+  // STEP 1: ACCRUAL ENTRY — Debit 5010 (Staff Salaries Expense - hits P&L), Credit 2030 (Accrued Staff Salaries Liability)
+  // ZERO cash/bank outflow on accrual!
+  try {
+    const accrualTxPayload: Omit<FinanceTransaction, 'id'> = {
+      date: accrualDate,
+      type: 'Expense',
+      purchaseType: 'SalaryAccrual',
+      category: 'Salaries',
+      amount: total,
+      paymentMode: 'Salary Accrual (Unpaid)',
+      description:
+        salaryData.description?.trim() ||
+        `Salary Accrued: ${salaryData.staffName}${salaryData.designation ? ` (${salaryData.designation})` : ''} for ${salaryData.salaryMonth}`,
+      ledgerAccountCode: expenseAccountCode,
+      contraAccountCode: liabilityAccountCode,
+      salaryDetails: {
+        staffName: salaryData.staffName,
+        designation: salaryData.designation,
+        salaryMonth: salaryData.salaryMonth,
+        totalSalary: total,
+        amountPaid: paid,
+        balanceDue,
+        advanceAmount,
+        isPartial: balanceDue > 0
+      }
+    };
+    accrualTransactionId = await addTransaction(accrualTxPayload);
+  } catch (txErr) {
+    console.warn('Failed to auto-add salary accrual transaction:', txErr);
+  }
+
+  // STEP 2: OPTIONAL IMMEDIATE PAYMENT — Debit 2030 (Accrued Staff Salaries), Credit Bank 1010 / Cash 1020
+  // Marked as purchaseType: 'SalarySettlement' so P&L is NOT double-counted!
   if (paid > 0) {
     try {
-      const txPayload: Omit<FinanceTransaction, 'id'> = {
-        date: salaryData.paymentDate || new Date().toISOString().split('T')[0],
+      const payMode = salaryData.paymentMode || 'Bank Transfer / NEFT / IMPS';
+      const settleTxPayload: Omit<FinanceTransaction, 'id'> = {
+        date: salaryData.paymentDate || accrualDate,
         type: 'Expense',
-        purchaseType: 'Salary',
-        category: 'Salaries',
+        purchaseType: 'SalarySettlement',
+        category: 'Salary Payment Settlement',
         amount: paid,
-        paymentMode: salaryData.paymentMode || 'Bank Transfer',
-        description: salaryData.description?.trim() || `Staff Salary: ${salaryData.staffName} (${salaryData.salaryMonth}) - ${status === 'Partially Paid' ? `Partial Paid (₹${paid.toLocaleString('en-IN')}) of ₹${total.toLocaleString('en-IN')}` : status === 'Advance' ? `Advance Payout of ₹${paid.toLocaleString('en-IN')}` : 'Full Settlement'}`,
-        ledgerAccountCode: salaryData.ledgerAccountCode || '5010',
-        contraAccountCode: salaryData.paymentMode?.toLowerCase().includes('cash') ? '1020' : '1010',
+        paymentMode: payMode,
+        description:
+          `Salary Payment: ${salaryData.staffName} (${salaryData.salaryMonth}) - ${
+            status === 'Partially Paid'
+              ? `Partial Payout (₹${paid.toLocaleString('en-IN')}) of ₹${total.toLocaleString('en-IN')}`
+              : status === 'Advance'
+              ? `Advance Payout of ₹${paid.toLocaleString('en-IN')}`
+              : 'Full Settlement'
+          }`,
+        ledgerAccountCode: liabilityAccountCode,
+        contraAccountCode: payMode.toLowerCase().includes('cash') ? '1020' : '1010',
         salaryDetails: {
           staffName: salaryData.staffName,
           designation: salaryData.designation,
@@ -87,9 +135,9 @@ export const addStaffSalary = async (
           isPartial: balanceDue > 0
         }
       };
-      transactionId = await addTransaction(txPayload);
+      transactionId = await addTransaction(settleTxPayload);
     } catch (txErr) {
-      console.warn('Failed to auto-add salary transaction:', txErr);
+      console.warn('Failed to auto-add initial salary settlement transaction:', txErr);
     }
   }
 
@@ -98,21 +146,28 @@ export const addStaffSalary = async (
     staffName: salaryData.staffName,
     salaryMonth: salaryData.salaryMonth,
     amount: paid,
-    paymentDate: salaryData.paymentDate,
-    paymentMode: salaryData.paymentMode,
-    description: `Initial ${status === 'Partially Paid' ? 'partial' : status === 'Advance' ? 'advance' : 'full'} payment`,
+    paymentDate: salaryData.paymentDate || accrualDate,
+    paymentMode: salaryData.paymentMode || 'Bank Transfer / NEFT / IMPS',
+    description: `Initial ${status === 'Partially Paid' ? 'partial' : status === 'Advance' ? 'advance' : 'full'} salary payment`,
     transactionId,
     createdAt: new Date().toISOString()
   }] : [];
 
   const payload: Omit<StaffSalary, 'id'> = removeUndefinedFields({
     ...salaryData,
+    accrualDate,
+    entryMode: 'Accrual',
     totalSalary: total,
     amountPaid: paid,
     balanceDue,
     advanceAmount,
     status,
+    ledgerAccountCode: expenseAccountCode,
+    liabilityAccountCode,
+    accrualTransactionId,
     transactionId,
+    paymentDate: paid > 0 ? (salaryData.paymentDate || accrualDate) : undefined,
+    paymentMode: paid > 0 ? (salaryData.paymentMode || 'Bank Transfer / NEFT / IMPS') : undefined,
     paymentHistory: initialPaymentHistory,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
@@ -126,13 +181,15 @@ export const addStaffSalary = async (
     console.warn('Firestore addStaffSalary fallback to local:', error);
   }
 
-  // Update local storage cache
   const existing = await getStaffSalaries();
-  const updated = [{ id: salaryId, ...payload }, ...existing];
+  const updated = [{ id: salaryId, ...payload }, ...existing.filter(s => s.id !== salaryId)];
   localStorage.setItem(STORAGE_SALARIES_KEY, JSON.stringify(updated));
 
-  await logActivity('Recorded Staff Salary', `Recorded salary of ₹${total} for ${salaryData.staffName} (${salaryData.salaryMonth}) [Paid: ₹${paid}, Due: ₹${balanceDue}]`);
-  return { salaryId, transactionId };
+  await logActivity(
+    'Accrued Staff Salary',
+    `Accrued salary of ₹${total} for ${salaryData.staffName} (${salaryData.salaryMonth}) [Paid: ₹${paid}, Liability Due: ₹${balanceDue}]`
+  );
+  return { salaryId, accrualTransactionId, transactionId };
 };
 
 export const recordSalaryPayment = async (
@@ -170,17 +227,26 @@ export const recordSalaryPayment = async (
     newStatus = 'Partially Paid';
   }
 
+  // Use SalarySettlement for accrual-mode salary records so P&L is NOT double-counted!
+  // Fallback to legacy 'Salary' only for older records created prior to SalaryAccrual support.
+  const isAccrualTracked = Boolean(target.accrualTransactionId || target.entryMode === 'Accrual');
+  const liabilityCode = target.liabilityAccountCode || '2030';
+
   let transactionId: string | undefined;
   try {
     const txPayload: Omit<FinanceTransaction, 'id'> = {
       date: payment.paymentDate,
       type: 'Expense',
-      purchaseType: 'Salary',
-      category: 'Salaries',
+      purchaseType: isAccrualTracked ? 'SalarySettlement' : 'Salary',
+      category: isAccrualTracked ? 'Salary Payment Settlement' : 'Salaries',
       amount: paymentAmount,
       paymentMode: payment.paymentMode,
-      description: payment.description?.trim() || `Salary Settlement for ${target.staffName} (${target.salaryMonth}) [Payment: ₹${paymentAmount.toLocaleString('en-IN')}, Remaining: ₹${newBalanceDue.toLocaleString('en-IN')}]`,
-      ledgerAccountCode: target.ledgerAccountCode || '5010',
+      description:
+        payment.description?.trim() ||
+        `Salary Payment for ${target.staffName} (${target.salaryMonth}) [Paid: ₹${paymentAmount.toLocaleString('en-IN')}, Remaining: ₹${newBalanceDue.toLocaleString('en-IN')}]${
+          payment.referenceNumber ? ` [Ref: ${payment.referenceNumber}]` : ''
+        }`,
+      ledgerAccountCode: isAccrualTracked ? liabilityCode : (target.ledgerAccountCode || '5010'),
       contraAccountCode: payment.paymentMode?.toLowerCase().includes('cash') ? '1020' : '1010',
       salaryDetails: {
         staffName: target.staffName,
@@ -195,7 +261,7 @@ export const recordSalaryPayment = async (
     };
     transactionId = await addTransaction(txPayload);
   } catch (err) {
-    console.warn('Failed to record partial salary transaction:', err);
+    console.warn('Failed to record salary payment transaction:', err);
   }
 
   const paymentRecord: SalaryPaymentRecord = {
@@ -219,6 +285,8 @@ export const recordSalaryPayment = async (
     balanceDue: newBalanceDue,
     advanceAmount: newAdvance,
     status: newStatus,
+    paymentDate: payment.paymentDate,
+    paymentMode: payment.paymentMode,
     paymentHistory: updatedHistory,
     updatedAt: new Date().toISOString()
   });
@@ -234,7 +302,7 @@ export const recordSalaryPayment = async (
   const updatedList = existing.map(s => s.id === salaryId ? { ...s, ...updateData } : s);
   localStorage.setItem(STORAGE_SALARIES_KEY, JSON.stringify(updatedList));
 
-  await logActivity('Staff Salary Payment', `Recorded additional salary payment of ₹${paymentAmount} for ${target.staffName} (${target.salaryMonth})`);
+  await logActivity('Staff Salary Payment', `Recorded salary payment of ₹${paymentAmount} for ${target.staffName} (${target.salaryMonth}) via ${payment.paymentMode}`);
   return { paymentId: paymentRecord.id!, transactionId };
 };
 
@@ -250,22 +318,29 @@ export const deleteStaffSalary = async (salaryId: string): Promise<void> => {
     console.warn('Firestore deleteStaffSalary error:', err);
   }
 
-  // If target has linked transaction, delete it
-  if (target?.transactionId) {
+  // Delete all linked accounting transactions (accrual + initial + installment settlements)
+  const linkedTxIds = new Set<string>();
+  if (target?.accrualTransactionId) linkedTxIds.add(target.accrualTransactionId);
+  if (target?.transactionId) linkedTxIds.add(target.transactionId);
+  (target?.paymentHistory || []).forEach(p => {
+    if (p.transactionId) linkedTxIds.add(p.transactionId);
+  });
+
+  for (const txId of linkedTxIds) {
     try {
-      await deleteTransaction(target.transactionId);
+      await deleteTransaction(txId);
     } catch (e) {
-      console.warn('Failed to delete linked salary transaction:', e);
+      console.warn(`Failed to delete linked salary transaction ${txId}:`, e);
     }
   }
 
   const updated = existing.filter(s => s.id !== salaryId);
   localStorage.setItem(STORAGE_SALARIES_KEY, JSON.stringify(updated));
-  await logActivity('Deleted Staff Salary', `Deleted salary record for ${target?.staffName || salaryId}`);
+  await logActivity('Deleted Staff Salary', `Deleted salary accrual & payment record for ${target?.staffName || salaryId}`);
 };
 
 // -------------------------------------------------------------
-// 2. ACCRUAL ENTRY & ACCRUED EXPENSE MANAGEMENT
+// 2. PURCHASE & PAYMENT / ACCRUED PAYABLE MANAGEMENT
 // -------------------------------------------------------------
 
 export const getAccruedExpenses = async (): Promise<AccruedExpense[]> => {
@@ -298,45 +373,99 @@ export const addAccruedExpense = async (
   accrualData: Omit<AccruedExpense, 'id' | 'createdAt' | 'updatedAt' | 'amountPaid' | 'balanceDue' | 'status'>
 ): Promise<{ accrualId: string; transactionId?: string }> => {
   const amount = Number(accrualData.amount) || 0;
-  if (amount <= 0) throw new Error('Accrual amount must be greater than zero');
+  if (amount <= 0) throw new Error('Purchase / bill amount must be greater than zero');
+
+  const isImmediatePaid = accrualData.purchaseMode === 'Immediate';
+  const purchaseDate = accrualData.incurredDate || new Date().toISOString().split('T')[0];
+  const immediatePayMode = accrualData.paymentMode || 'Bank Transfer / NEFT / IMPS';
 
   let transactionId: string | undefined;
 
-  // Accrual Entry: Record expense now (debit expense head, credit 2010 accounts payable)
-  try {
-    const txPayload: Omit<FinanceTransaction, 'id'> = {
-      date: accrualData.incurredDate || new Date().toISOString().split('T')[0],
-      type: 'Expense',
-      purchaseType: 'Accrual',
-      category: accrualData.category || 'Accrued Expenses',
-      amount,
-      paymentMode: 'Accrual / Accounts Payable (Unpaid)',
-      description: accrualData.description?.trim() || `Accrued Expense: ${accrualData.category} owed to ${accrualData.vendorOrRecipient} (Due: ${accrualData.dueDate})`,
-      ledgerAccountCode: accrualData.expenseAccountCode || '5020',
-      contraAccountCode: accrualData.liabilityAccountCode || '2010',
-      accrualDetails: {
-        vendorOrRecipient: accrualData.vendorOrRecipient,
-        incurredDate: accrualData.incurredDate,
-        dueDate: accrualData.dueDate,
-        isSettlement: false,
-        originalAccrualAmount: amount,
-        remainingBalance: amount,
-        invoiceNumber: accrualData.invoiceNumber
-      }
-    };
-    transactionId = await addTransaction(txPayload);
-  } catch (err) {
-    console.warn('Failed to add accrual accounting transaction:', err);
+  if (isImmediatePaid) {
+    // Immediate Paid Purchase: Debit Expense (5xxx), Credit Bank (1010) / Cash (1020)
+    try {
+      const txPayload: Omit<FinanceTransaction, 'id'> = {
+        date: purchaseDate,
+        type: 'Expense',
+        purchaseType: 'Expense',
+        category: accrualData.category || 'Other Operational Expense',
+        amount,
+        paymentMode: immediatePayMode,
+        description:
+          accrualData.description?.trim() ||
+          `Purchase Paid: ${accrualData.category} from ${accrualData.vendorOrRecipient}${accrualData.invoiceNumber ? ` (Bill #${accrualData.invoiceNumber})` : ''}`,
+        ledgerAccountCode: accrualData.expenseAccountCode || '5040',
+        contraAccountCode: immediatePayMode.toLowerCase().includes('cash') ? '1020' : '1010',
+        accrualDetails: {
+          vendorOrRecipient: accrualData.vendorOrRecipient,
+          incurredDate: purchaseDate,
+          dueDate: accrualData.dueDate || purchaseDate,
+          isSettlement: false,
+          originalAccrualAmount: amount,
+          remainingBalance: 0,
+          invoiceNumber: accrualData.invoiceNumber
+        }
+      };
+      transactionId = await addTransaction(txPayload);
+    } catch (err) {
+      console.warn('Failed to add immediate purchase transaction:', err);
+    }
+  } else {
+    // Credit Purchase / Accrual Entry: Debit Expense (5xxx), Credit Accounts Payable (2010) — ZERO immediate cash outflow
+    try {
+      const txPayload: Omit<FinanceTransaction, 'id'> = {
+        date: purchaseDate,
+        type: 'Expense',
+        purchaseType: 'Accrual',
+        category: accrualData.category || 'Accrued Expenses',
+        amount,
+        paymentMode: 'Accrual / Accounts Payable (Unpaid)',
+        description:
+          accrualData.description?.trim() ||
+          `Purchase Bill (Payable): ${accrualData.category} from ${accrualData.vendorOrRecipient}${accrualData.invoiceNumber ? ` (Bill #${accrualData.invoiceNumber})` : ''} (Due: ${accrualData.dueDate})`,
+        ledgerAccountCode: accrualData.expenseAccountCode || '5020',
+        contraAccountCode: accrualData.liabilityAccountCode || '2010',
+        accrualDetails: {
+          vendorOrRecipient: accrualData.vendorOrRecipient,
+          incurredDate: purchaseDate,
+          dueDate: accrualData.dueDate,
+          isSettlement: false,
+          originalAccrualAmount: amount,
+          remainingBalance: amount,
+          invoiceNumber: accrualData.invoiceNumber
+        }
+      };
+      transactionId = await addTransaction(txPayload);
+    } catch (err) {
+      console.warn('Failed to add accrual accounting transaction:', err);
+    }
   }
+
+  const initialSettlements: AccrualSettlementRecord[] = isImmediatePaid
+    ? [{
+        id: `set-${Date.now()}`,
+        accrualId: 'immediate',
+        vendorOrRecipient: accrualData.vendorOrRecipient,
+        category: accrualData.category,
+        amount,
+        paymentDate: purchaseDate,
+        paymentMode: immediatePayMode,
+        referenceNumber: accrualData.referenceNumber,
+        description: accrualData.description?.trim() || 'Paid at time of purchase',
+        transactionId,
+        createdAt: new Date().toISOString()
+      }]
+    : [];
 
   const payload: Omit<AccruedExpense, 'id'> = removeUndefinedFields({
     ...accrualData,
+    purchaseMode: isImmediatePaid ? 'Immediate' : 'Credit',
     amount,
-    amountPaid: 0,
-    balanceDue: amount,
-    status: 'Pending',
+    amountPaid: isImmediatePaid ? amount : 0,
+    balanceDue: isImmediatePaid ? 0 : amount,
+    status: isImmediatePaid ? 'Settled' : 'Pending',
     transactionId,
-    settlementHistory: [],
+    settlementHistory: initialSettlements,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
   });
@@ -350,10 +479,13 @@ export const addAccruedExpense = async (
   }
 
   const existing = await getAccruedExpenses();
-  const updated = [{ id: accrualId, ...payload }, ...existing];
+  const updated = [{ id: accrualId, ...payload }, ...existing.filter(a => a.id !== accrualId)];
   localStorage.setItem(STORAGE_ACCRUALS_KEY, JSON.stringify(updated));
 
-  await logActivity('Recorded Accrual Entry', `Recorded accrued liability of ₹${amount} for ${accrualData.category} to ${accrualData.vendorOrRecipient} (Due: ${accrualData.dueDate})`);
+  await logActivity(
+    isImmediatePaid ? 'Recorded Direct Purchase' : 'Recorded Credit Purchase / Bill',
+    `Recorded ${isImmediatePaid ? 'paid purchase' : 'payable purchase bill'} of ₹${amount} for ${accrualData.category} from ${accrualData.vendorOrRecipient}`
+  );
   return { accrualId, transactionId };
 };
 
@@ -369,18 +501,18 @@ export const settleAccrual = async (
 ): Promise<{ settlementId: string; transactionId?: string }> => {
   const existing = await getAccruedExpenses();
   const target = existing.find(a => a.id === accrualId);
-  if (!target) throw new Error('Accrual record not found');
+  if (!target) throw new Error('Purchase / Payable record not found');
 
   const paymentAmount = Number(settlement.amount);
-  if (paymentAmount <= 0) throw new Error('Settlement amount must be greater than zero');
+  if (paymentAmount <= 0) throw new Error('Payment amount must be greater than zero');
 
   const newAmountPaid = (target.amountPaid || 0) + paymentAmount;
-  const newBalanceDue = Math.max(0, target.amount - newAmountPaid);
-  const newStatus: AccruedExpense['status'] = newBalanceDue === 0 ? 'Settled' : 'Partially Paid';
+  const newBalanceDue = Math.max(0, Number((target.amount - newAmountPaid).toFixed(2)));
+  const newStatus: AccruedExpense['status'] = newBalanceDue <= 0.01 ? 'Settled' : 'Partially Paid';
 
   let transactionId: string | undefined;
 
-  // Accrual Settlement Payment:
+  // Purchase Payment / Accrual Settlement:
   // Debit 2010 (Accounts Payable) to reduce liability
   // Credit Bank/Cash (1010/1020) for actual cash outflow
   // CRITICAL: Marked as purchaseType: 'AccrualSettlement' so P&L is NOT hit twice!
@@ -389,12 +521,16 @@ export const settleAccrual = async (
       date: settlement.paymentDate || new Date().toISOString().split('T')[0],
       type: 'Expense',
       purchaseType: 'AccrualSettlement',
-      category: 'Accrual Settlement',
+      category: 'Purchase Payment Settlement',
       amount: paymentAmount,
       paymentMode: settlement.paymentMode || 'Bank Transfer',
-      description: settlement.description?.trim() || `Payment against Accrued ${target.category} to ${target.vendorOrRecipient} (Ref #${target.invoiceNumber || accrualId.slice(-6).toUpperCase()})`,
-      ledgerAccountCode: '2010', // Debits liability account
-      contraAccountCode: settlement.paymentMode?.toLowerCase().includes('cash') ? '1020' : '1010', // Credits cash or bank
+      description:
+        settlement.description?.trim() ||
+        `Vendor Payment: ${target.vendorOrRecipient} - ${target.category} (Bill #${target.invoiceNumber || accrualId.slice(-6).toUpperCase()})${
+          settlement.referenceNumber ? ` [Ref: ${settlement.referenceNumber}]` : ''
+        }`,
+      ledgerAccountCode: target.liabilityAccountCode || '2010',
+      contraAccountCode: settlement.paymentMode?.toLowerCase().includes('cash') ? '1020' : '1010',
       accrualDetails: {
         accrualId,
         vendorOrRecipient: target.vendorOrRecipient,
@@ -405,7 +541,7 @@ export const settleAccrual = async (
     };
     transactionId = await addTransaction(txPayload);
   } catch (err) {
-    console.warn('Failed to record accrual settlement transaction:', err);
+    console.warn('Failed to record vendor payment settlement transaction:', err);
   }
 
   const settlementRecord: AccrualSettlementRecord = {
@@ -443,7 +579,7 @@ export const settleAccrual = async (
   const updatedList = existing.map(a => a.id === accrualId ? { ...a, ...updateData } : a);
   localStorage.setItem(STORAGE_ACCRUALS_KEY, JSON.stringify(updatedList));
 
-  await logActivity('Settled Accrual', `Settled ₹${paymentAmount} of accrued ${target.category} owed to ${target.vendorOrRecipient} (Balance Remaining: ₹${newBalanceDue})`);
+  await logActivity('Recorded Vendor Payment', `Paid ₹${paymentAmount} towards ${target.category} bill from ${target.vendorOrRecipient} (Balance Remaining: ₹${newBalanceDue})`);
   return { settlementId: settlementRecord.id!, transactionId };
 };
 
@@ -459,17 +595,24 @@ export const deleteAccruedExpense = async (accrualId: string): Promise<void> => 
     console.warn('Firestore deleteAccruedExpense error:', err);
   }
 
-  if (target?.transactionId) {
+  // Delete linked purchase transaction AND all settlement payment transactions
+  const linkedTxIds = new Set<string>();
+  if (target?.transactionId) linkedTxIds.add(target.transactionId);
+  (target?.settlementHistory || []).forEach(s => {
+    if (s.transactionId) linkedTxIds.add(s.transactionId);
+  });
+
+  for (const txId of linkedTxIds) {
     try {
-      await deleteTransaction(target.transactionId);
+      await deleteTransaction(txId);
     } catch (e) {
-      console.warn('Failed to delete linked accrual transaction:', e);
+      console.warn(`Failed to delete linked purchase transaction ${txId}:`, e);
     }
   }
 
   const updated = existing.filter(a => a.id !== accrualId);
   localStorage.setItem(STORAGE_ACCRUALS_KEY, JSON.stringify(updated));
-  await logActivity('Deleted Accrual', `Deleted accrued expense for ${target?.category || accrualId} (${target?.vendorOrRecipient})`);
+  await logActivity('Deleted Purchase Bill', `Deleted purchase/payable record for ${target?.category || accrualId} (${target?.vendorOrRecipient})`);
 };
 
 // -------------------------------------------------------------

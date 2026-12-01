@@ -28,9 +28,11 @@ const safeNum = (val: any): number => {
 };
 
 // Map transaction categories to account codes
-const EXPENSE_CATEGORY_TO_CODE: Record<string, string> = {
+export const EXPENSE_CATEGORY_TO_CODE: Record<string, string> = {
   'Salaries & Staff Welfare': '5010',
   'Salaries': '5010',
+  'Salary': '5010',
+  'Staff Salaries': '5010',
   'Rent & Premises': '5020',
   'Rent': '5020',
   'Utilities & Electricity': '5030',
@@ -50,6 +52,7 @@ const EXPENSE_CATEGORY_TO_CODE: Record<string, string> = {
   'Training': '5090',
   'Office & Printing Supplies': '5040',
   'Bank Charges': '5100',
+  'Bank Charges & Fees': '5100',
   'Taxi & General Conveyance': '5130',
   'Conveyance': '5130',
   'Documentation & Registration': '5140',
@@ -532,11 +535,12 @@ export const isExpenseTx = (t: FinanceTransaction): boolean => {
     return false;
   }
 
-  if (t.purchaseType === 'AccrualSettlement') return false;
+  if (t.purchaseType === 'AccrualSettlement' || t.purchaseType === 'SalarySettlement') return false;
 
   return t.type === 'Expense' || 
          t.purchaseType === 'Expense' || 
          t.purchaseType === 'Salary' || 
+         t.purchaseType === 'SalaryAccrual' ||
          t.purchaseType === 'Accrual';
 };
 
@@ -566,42 +570,65 @@ export const getRawEntriesForAccount = (
   // 1. BANK ACCOUNT (1010)
   // ----------------------------------------------------
   if (code === '1010') {
-    // Fee payments via digital / bank
+    // Fee payments via digital / bank (supports multi-receipt history + legacy fallback)
     fees.forEach(f => {
-      const paid = safeNum(f.amountPaid);
-      if (paid > 0 && !isCashMode(f.paymentMode)) {
-        const typeLower = (f.type || '').toLowerCase();
-        const customLower = (f.customTypeName || '').toLowerCase();
-        const isSession = f.billingBasis === 'per_session' ||
-          typeLower.includes('session') ||
-          typeLower.includes('special education') ||
-          typeLower.includes('speech') ||
-          typeLower.includes('assessment') ||
-          typeLower.includes('therapy') ||
-          customLower.includes('session') ||
-          customLower.includes('therapy');
-        const isReg = typeLower.includes('registration') || typeLower.includes('admission');
-        const counterCode = isSession ? '4020' : (isReg ? '4030' : '4010');
-        const counterName = isSession
-          ? 'Specialized Child Care & Activity Session Fees'
-          : (isReg ? 'Child Admission & Registration Fees' : 'Tuition & Child Care Revenue');
+      const typeLower = (f.type || '').toLowerCase();
+      const customLower = (f.customTypeName || '').toLowerCase();
+      const isSession = f.billingBasis === 'per_session' ||
+        typeLower.includes('session') ||
+        typeLower.includes('special education') ||
+        typeLower.includes('speech') ||
+        typeLower.includes('assessment') ||
+        typeLower.includes('therapy') ||
+        customLower.includes('session') ||
+        customLower.includes('therapy');
+      const isReg = typeLower.includes('registration') || typeLower.includes('admission');
+      const counterCode = isSession ? '4020' : (isReg ? '4030' : '4010');
+      const counterName = isSession
+        ? 'Specialized Child Care & Activity Session Fees'
+        : (isReg ? 'Child Admission & Registration Fees' : 'Tuition & Child Care Revenue');
 
-        const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
-        entries.push({
-          id: `fee-${f.id || Math.random()}`,
-          date,
-          voucherNumber: `FEE-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
-          accountCode: '1010',
-          accountName: account.name,
-          counterAccountCode: counterCode,
-          counterAccountName: counterName,
-          particulars: `Fee Collection: ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}${f.notes ? ` (${f.notes})` : ''}`,
-          paymentMode: f.paymentMode || 'Bank / Online Transfer',
-          debit: paid,
-          credit: 0,
-          transactionType: 'Fee Receipt',
-          rawItem: f
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        f.receiptHistory.forEach((rec, idx) => {
+          const recAmt = safeNum(rec.amount);
+          if (recAmt > 0 && !isCashMode(rec.paymentMode)) {
+            entries.push({
+              id: `fee-rcp-bnk-${f.id || 'f'}-${rec.receiptId || idx}`,
+              date: rec.date || f.dueDate || '2026-01-01',
+              voucherNumber: rec.receiptNumber || `RCP-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
+              accountCode: '1010',
+              accountName: account.name,
+              counterAccountCode: counterCode,
+              counterAccountName: counterName,
+              particulars: `Fee Receipt (${rec.receiptNumber}): ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}${rec.referenceNumber ? ` [Ref: ${rec.referenceNumber}]` : ''}`,
+              paymentMode: rec.paymentMode || 'Bank / Online Transfer',
+              debit: recAmt,
+              credit: 0,
+              transactionType: 'Fee Receipt',
+              rawItem: f
+            });
+          }
         });
+      } else {
+        const paid = safeNum(f.amountPaid);
+        if (paid > 0 && !isCashMode(f.paymentMode)) {
+          const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
+          entries.push({
+            id: `fee-${f.id || Math.random()}`,
+            date,
+            voucherNumber: `FEE-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
+            accountCode: '1010',
+            accountName: account.name,
+            counterAccountCode: counterCode,
+            counterAccountName: counterName,
+            particulars: `Fee Collection: ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}${f.notes ? ` (${f.notes})` : ''}`,
+            paymentMode: f.paymentMode || 'Bank / Online Transfer',
+            debit: paid,
+            credit: 0,
+            transactionType: 'Fee Receipt',
+            rawItem: f
+          });
+        }
       }
     });
 
@@ -647,8 +674,8 @@ export const getRawEntriesForAccount = (
 
     // Operating expenses paid via bank
     transactions.filter(t => isExpenseTx(t) && !isCashMode(t.paymentMode)).forEach(t => {
-      // Exclude unpaid accruals from bank outflow
-      if (t.purchaseType === 'Accrual') return;
+      // Exclude unpaid accruals & salary accruals from bank outflow
+      if (t.purchaseType === 'Accrual' || t.purchaseType === 'SalaryAccrual') return;
 
       const amt = safeNum(t.amount);
       const targetExpCode = t.ledgerAccountCode || EXPENSE_CATEGORY_TO_CODE[t.category] || (t.purchaseType === 'Salary' ? '5010' : '5040');
@@ -716,22 +743,44 @@ export const getRawEntriesForAccount = (
       });
     });
 
-    // Accrual Settlements paid via bank (Debits 2010 Accounts Payable, Credits Bank 1010)
+    // Accrual / Purchase Payable Settlements paid via bank (Debits 2010/2030, Credits Bank 1010)
     transactions.filter(t => t.purchaseType === 'AccrualSettlement' && !isCashMode(t.paymentMode)).forEach(t => {
       const amt = safeNum(t.amount);
+      const liabCode = t.ledgerAccountCode || '2010';
       entries.push({
         id: `txn-set-bnk-${t.id || Math.random()}`,
         date: t.date,
         voucherNumber: `SET-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
         accountCode: '1010',
         accountName: account.name,
-        counterAccountCode: '2010',
-        counterAccountName: findAccountName('2010'),
-        particulars: `${t.description || 'Accrual Settlement Payment'}`,
+        counterAccountCode: liabCode,
+        counterAccountName: findAccountName(liabCode),
+        particulars: `${t.description || 'Purchase / Payable Payment'}`,
         paymentMode: t.paymentMode || 'Bank Transfer',
         debit: 0,
         credit: amt,
-        transactionType: 'Accrual Settlement',
+        transactionType: 'Payable Settlement',
+        rawItem: t
+      });
+    });
+
+    // Salary Settlements paid via bank (Debits 2030 Accrued Staff Salaries, Credits Bank 1010)
+    transactions.filter(t => t.purchaseType === 'SalarySettlement' && !isCashMode(t.paymentMode)).forEach(t => {
+      const amt = safeNum(t.amount);
+      const liabCode = t.ledgerAccountCode || '2030';
+      entries.push({
+        id: `txn-salset-bnk-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `SAL-PAY-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
+        accountCode: '1010',
+        accountName: account.name,
+        counterAccountCode: liabCode,
+        counterAccountName: findAccountName(liabCode),
+        particulars: `${t.description || 'Accrued Salary Payment'}`,
+        paymentMode: t.paymentMode || 'Bank Transfer',
+        debit: 0,
+        credit: amt,
+        transactionType: 'Salary Payment',
         rawItem: t
       });
     });
@@ -821,42 +870,65 @@ export const getRawEntriesForAccount = (
         rawItem: t
       });
     });
-    // Fee payments via physical cash
+    // Fee payments via physical cash (supports multi-receipt history + legacy fallback)
     fees.forEach(f => {
-      const paid = safeNum(f.amountPaid);
-      if (paid > 0 && isCashMode(f.paymentMode)) {
-        const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
-        const typeLower = (f.type || '').toLowerCase();
-        const customLower = (f.customTypeName || '').toLowerCase();
-        const isSession = f.billingBasis === 'per_session' ||
-          typeLower.includes('session') ||
-          typeLower.includes('special education') ||
-          typeLower.includes('speech') ||
-          typeLower.includes('assessment') ||
-          typeLower.includes('therapy') ||
-          customLower.includes('session') ||
-          customLower.includes('therapy');
-        const isReg = typeLower.includes('registration') || typeLower.includes('admission');
-        const counterCode = isSession ? '4020' : (isReg ? '4030' : '4010');
-        const counterName = isSession
-          ? 'Specialized Child Care & Activity Session Fees'
-          : (isReg ? 'Child Admission & Registration Fees' : 'Tuition & Child Care Revenue');
+      const typeLower = (f.type || '').toLowerCase();
+      const customLower = (f.customTypeName || '').toLowerCase();
+      const isSession = f.billingBasis === 'per_session' ||
+        typeLower.includes('session') ||
+        typeLower.includes('special education') ||
+        typeLower.includes('speech') ||
+        typeLower.includes('assessment') ||
+        typeLower.includes('therapy') ||
+        customLower.includes('session') ||
+        customLower.includes('therapy');
+      const isReg = typeLower.includes('registration') || typeLower.includes('admission');
+      const counterCode = isSession ? '4020' : (isReg ? '4030' : '4010');
+      const counterName = isSession
+        ? 'Specialized Child Care & Activity Session Fees'
+        : (isReg ? 'Child Admission & Registration Fees' : 'Tuition & Child Care Revenue');
 
-        entries.push({
-          id: `fee-cash-${f.id || Math.random()}`,
-          date,
-          voucherNumber: `CSH-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
-          accountCode: '1020',
-          accountName: account.name,
-          counterAccountCode: counterCode,
-          counterAccountName: counterName,
-          particulars: `Walk-in Cash Fee: ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}`,
-          paymentMode: 'Cash',
-          debit: paid,
-          credit: 0,
-          transactionType: 'Fee Receipt',
-          rawItem: f
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        f.receiptHistory.forEach((rec, idx) => {
+          const recAmt = safeNum(rec.amount);
+          if (recAmt > 0 && isCashMode(rec.paymentMode)) {
+            entries.push({
+              id: `fee-rcp-csh-${f.id || 'f'}-${rec.receiptId || idx}`,
+              date: rec.date || f.dueDate || '2026-01-01',
+              voucherNumber: rec.receiptNumber || `CSH-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
+              accountCode: '1020',
+              accountName: account.name,
+              counterAccountCode: counterCode,
+              counterAccountName: counterName,
+              particulars: `Cash Fee Receipt (${rec.receiptNumber}): ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}`,
+              paymentMode: 'Cash',
+              debit: recAmt,
+              credit: 0,
+              transactionType: 'Fee Receipt',
+              rawItem: f
+            });
+          }
         });
+      } else {
+        const paid = safeNum(f.amountPaid);
+        if (paid > 0 && isCashMode(f.paymentMode)) {
+          const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
+          entries.push({
+            id: `fee-cash-${f.id || Math.random()}`,
+            date,
+            voucherNumber: `CSH-${f.id ? f.id.slice(-6).toUpperCase() : 'REC'}`,
+            accountCode: '1020',
+            accountName: account.name,
+            counterAccountCode: counterCode,
+            counterAccountName: counterName,
+            particulars: `Walk-in Cash Fee: ${f.studentName} - ${f.customTypeName || f.type || 'Child Care Fee'}`,
+            paymentMode: 'Cash',
+            debit: paid,
+            credit: 0,
+            transactionType: 'Fee Receipt',
+            rawItem: f
+          });
+        }
       }
     });
 
@@ -902,8 +974,8 @@ export const getRawEntriesForAccount = (
 
     // Expenses paid via cash
     transactions.filter(t => isExpenseTx(t) && isCashMode(t.paymentMode)).forEach(t => {
-      // Exclude unpaid accruals from physical cash disbursement
-      if (t.purchaseType === 'Accrual') return;
+      // Exclude unpaid accruals & salary accruals from physical cash disbursement
+      if (t.purchaseType === 'Accrual' || t.purchaseType === 'SalaryAccrual') return;
 
       const amt = safeNum(t.amount);
       const targetExpCode = t.ledgerAccountCode || EXPENSE_CATEGORY_TO_CODE[t.category] || (t.purchaseType === 'Salary' ? '5010' : '5040');
@@ -971,22 +1043,44 @@ export const getRawEntriesForAccount = (
       });
     });
 
-    // Accrual Settlements paid via cash (Debits 2010 Accounts Payable, Credits Petty Cash 1020)
+    // Accrual / Payable Settlements paid via cash (Debits 2010/2030, Credits Petty Cash 1020)
     transactions.filter(t => t.purchaseType === 'AccrualSettlement' && isCashMode(t.paymentMode)).forEach(t => {
       const amt = safeNum(t.amount);
+      const liabCode = t.ledgerAccountCode || '2010';
       entries.push({
         id: `txn-set-csh-${t.id || Math.random()}`,
         date: t.date,
         voucherNumber: `SET-CSH-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
         accountCode: '1020',
         accountName: account.name,
-        counterAccountCode: '2010',
-        counterAccountName: findAccountName('2010'),
-        particulars: `Petty Cash Accrual Settlement: ${t.description || t.category}`,
+        counterAccountCode: liabCode,
+        counterAccountName: findAccountName(liabCode),
+        particulars: `Petty Cash Payable Settlement: ${t.description || t.category}`,
         paymentMode: t.paymentMode || 'Cash',
         debit: 0,
         credit: amt,
-        transactionType: 'Accrual Settlement',
+        transactionType: 'Payable Settlement',
+        rawItem: t
+      });
+    });
+
+    // Salary Settlements paid via cash (Debits 2030 Accrued Staff Salaries, Credits Petty Cash 1020)
+    transactions.filter(t => t.purchaseType === 'SalarySettlement' && isCashMode(t.paymentMode)).forEach(t => {
+      const amt = safeNum(t.amount);
+      const liabCode = t.ledgerAccountCode || '2030';
+      entries.push({
+        id: `txn-salset-csh-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `SAL-CSH-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
+        accountCode: '1020',
+        accountName: account.name,
+        counterAccountCode: liabCode,
+        counterAccountName: findAccountName(liabCode),
+        particulars: `Petty Cash Salary Payment: ${t.description || t.category}`,
+        paymentMode: t.paymentMode || 'Cash',
+        debit: 0,
+        credit: amt,
+        transactionType: 'Salary Payment',
         rawItem: t
       });
     });
@@ -1020,8 +1114,30 @@ export const getRawEntriesForAccount = (
         });
       }
 
-      // Credit: Fee collection reducing receivable
-      if (paid > 0) {
+      // Credit: Fee collection reducing receivable (supports receiptHistory + legacy fallback)
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        f.receiptHistory.forEach((rec, idx) => {
+          const recAmt = safeNum(rec.amount);
+          if (recAmt > 0) {
+            const isCash = isCashMode(rec.paymentMode);
+            entries.push({
+              id: `recv-paid-${f.id || 'f'}-${rec.receiptId || idx}`,
+              date: rec.date || date,
+              voucherNumber: rec.receiptNumber || `REC-${f.id ? f.id.slice(-6).toUpperCase() : 'PAY'}`,
+              accountCode: '1200',
+              accountName: account.name,
+              counterAccountCode: isCash ? '1020' : '1010',
+              counterAccountName: isCash ? 'Petty Cash & Cash Drawer' : 'Operating Bank Account',
+              particulars: `Fee Receipt (${rec.receiptNumber}): ${f.studentName} via ${rec.paymentMode || 'Payment'}`,
+              paymentMode: rec.paymentMode || 'Payment',
+              debit: 0,
+              credit: recAmt,
+              transactionType: 'Fee Receipt',
+              rawItem: f
+            });
+          }
+        });
+      } else if (paid > 0) {
         const isCash = isCashMode(f.paymentMode);
         entries.push({
           id: `recv-paid-${f.id || Math.random()}`,
@@ -1159,23 +1275,47 @@ export const getRawEntriesForAccount = (
         }
 
         if (matches) {
-          const isCash = isCashMode(f.paymentMode);
-          const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
-          entries.push({
-            id: `rev-${code}-${f.id || Math.random()}`,
-            date,
-            voucherNumber: `REV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEES'}`,
-            accountCode: code,
-            accountName: account.name,
-            counterAccountCode: isCash ? '1020' : '1010',
-            counterAccountName: isCash ? 'Petty Cash & Cash Drawer' : 'Operating Bank Account',
-            particulars: `Fee Revenue Earned: ${f.studentName} (${f.customTypeName || f.type || 'Child Care Fee'})`,
-            paymentMode: f.paymentMode || 'Bank / Online',
-            debit: 0,
-            credit: paid,
-            transactionType: 'Revenue',
-            rawItem: f
-          });
+          if (f.receiptHistory && f.receiptHistory.length > 0) {
+            f.receiptHistory.forEach((rec, idx) => {
+              const recAmt = safeNum(rec.amount);
+              if (recAmt > 0) {
+                const isCash = isCashMode(rec.paymentMode);
+                entries.push({
+                  id: `rev-${code}-${f.id || 'f'}-${rec.receiptId || idx}`,
+                  date: rec.date || f.dueDate || '2026-01-01',
+                  voucherNumber: rec.receiptNumber || `REV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEES'}`,
+                  accountCode: code,
+                  accountName: account.name,
+                  counterAccountCode: isCash ? '1020' : '1010',
+                  counterAccountName: isCash ? 'Petty Cash & Cash Drawer' : 'Operating Bank Account',
+                  particulars: `Fee Revenue (${rec.receiptNumber}): ${f.studentName} (${f.customTypeName || f.type || 'Child Care Fee'})`,
+                  paymentMode: rec.paymentMode || 'Bank / Online',
+                  debit: 0,
+                  credit: recAmt,
+                  transactionType: 'Revenue',
+                  rawItem: f
+                });
+              }
+            });
+          } else {
+            const isCash = isCashMode(f.paymentMode);
+            const date = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
+            entries.push({
+              id: `rev-${code}-${f.id || Math.random()}`,
+              date,
+              voucherNumber: `REV-${f.id ? f.id.slice(-6).toUpperCase() : 'FEES'}`,
+              accountCode: code,
+              accountName: account.name,
+              counterAccountCode: isCash ? '1020' : '1010',
+              counterAccountName: isCash ? 'Petty Cash & Cash Drawer' : 'Operating Bank Account',
+              particulars: `Fee Revenue Earned: ${f.studentName} (${f.customTypeName || f.type || 'Child Care Fee'})`,
+              paymentMode: f.paymentMode || 'Bank / Online',
+              debit: 0,
+              credit: paid,
+              transactionType: 'Revenue',
+              rawItem: f
+            });
+          }
         }
       }
     });
@@ -1207,29 +1347,37 @@ export const getRawEntriesForAccount = (
   }
 
   // ----------------------------------------------------
-  // 10. OPERATING EXPENSES (5010 - 5100)
+  // 10. OPERATING EXPENSES (5010 - 5180, excluding 5120 Depreciation)
   // ----------------------------------------------------
   else if (code.startsWith('5') && code !== '5120') {
     transactions.filter(isExpenseTx).forEach(t => {
-      const targetCode = EXPENSE_CATEGORY_TO_CODE[t.category] || '5040';
-      // Match either direct mapping or custom linkedCategory
+      const targetCode =
+        t.ledgerAccountCode ||
+        EXPENSE_CATEGORY_TO_CODE[t.category] ||
+        (t.purchaseType === 'Salary' || t.purchaseType === 'SalaryAccrual' ? '5010' : '5040');
       const isMatch = targetCode === code || (account.linkedCategory && t.category.toLowerCase().includes(account.linkedCategory.toLowerCase()));
       if (isMatch) {
         const amt = safeNum(t.amount);
+        const isAccrualEntry = t.purchaseType === 'Accrual' || t.purchaseType === 'SalaryAccrual';
         const isCash = isCashMode(t.paymentMode);
+        const counterCode = isAccrualEntry
+          ? (t.contraAccountCode || (t.purchaseType === 'SalaryAccrual' ? '2030' : '2010'))
+          : (isCash ? '1020' : '1010');
         entries.push({
           id: `exp-${code}-${t.id || Math.random()}`,
           date: t.date,
-          voucherNumber: `VOU-${t.id ? t.id.slice(-6).toUpperCase() : 'EXP'}`,
+          voucherNumber: isAccrualEntry
+            ? `ACCR-${t.id ? t.id.slice(-6).toUpperCase() : 'EXP'}`
+            : `VOU-${t.id ? t.id.slice(-6).toUpperCase() : 'EXP'}`,
           accountCode: code,
           accountName: account.name,
-          counterAccountCode: isCash ? '1020' : '1010',
-          counterAccountName: isCash ? 'Petty Cash & Cash Drawer' : 'Operating Bank Account',
+          counterAccountCode: counterCode,
+          counterAccountName: findAccountName(counterCode),
           particulars: `${t.description || t.category} [${t.category}]`,
-          paymentMode: t.paymentMode || 'Bank Transfer',
+          paymentMode: t.paymentMode || (isAccrualEntry ? 'Accrual (Unpaid)' : 'Bank Transfer'),
           debit: amt,
           credit: 0,
-          transactionType: 'Expense',
+          transactionType: isAccrualEntry ? 'Accrued Expense' : 'Expense',
           rawItem: t
         });
       }
@@ -1248,10 +1396,10 @@ export const getRawEntriesForAccount = (
   // 12. ACCOUNTS PAYABLE / ACCRUED EXPENSES (2010)
   // ----------------------------------------------------
   else if (code === '2010') {
-    // A. Accrual Created (Credit 2010 to record liability)
-    transactions.filter(t => t.purchaseType === 'Accrual').forEach(t => {
+    // A. Accrual / Credit Purchase Created (Credit 2010 to record liability)
+    transactions.filter(t => t.purchaseType === 'Accrual' && (t.contraAccountCode || '2010') === '2010').forEach(t => {
       const amt = safeNum(t.amount);
-      const expenseCode = t.ledgerAccountCode || '5020';
+      const expenseCode = t.ledgerAccountCode || EXPENSE_CATEGORY_TO_CODE[t.category] || '5020';
       entries.push({
         id: `acc-cr-${t.id || Math.random()}`,
         date: t.date,
@@ -1260,17 +1408,17 @@ export const getRawEntriesForAccount = (
         accountName: account.name,
         counterAccountCode: expenseCode,
         counterAccountName: findAccountName(expenseCode),
-        particulars: `Accrual Recorded: ${t.description || t.category} [${t.accrualDetails?.vendorOrRecipient || 'Vendor'}]`,
+        particulars: `Purchase / Accrual Recorded: ${t.description || t.category} [${t.accrualDetails?.vendorOrRecipient || 'Vendor'}]`,
         paymentMode: 'Accrual (Unpaid)',
         debit: 0,
         credit: amt,
-        transactionType: 'Accrual Liability Recognized',
+        transactionType: 'Accounts Payable Recognized',
         rawItem: t
       });
     });
 
-    // B. Accrual Settled (Debit 2010 to reduce/extinguish liability)
-    transactions.filter(t => t.purchaseType === 'AccrualSettlement').forEach(t => {
+    // B. Payable Settled (Debit 2010 to reduce/extinguish liability)
+    transactions.filter(t => t.purchaseType === 'AccrualSettlement' && (t.ledgerAccountCode || '2010') === '2010').forEach(t => {
       const amt = safeNum(t.amount);
       const isCash = isCashMode(t.paymentMode);
       const bankCode = isCash ? '1020' : '1010';
@@ -1282,11 +1430,11 @@ export const getRawEntriesForAccount = (
         accountName: account.name,
         counterAccountCode: bankCode,
         counterAccountName: findAccountName(bankCode),
-        particulars: `Accrual Payment/Settlement: ${t.description || t.category}`,
+        particulars: `Vendor Payment / Settlement: ${t.description || t.category}`,
         paymentMode: t.paymentMode || 'Bank Transfer',
         debit: amt,
         credit: 0,
-        transactionType: 'Accrual Settlement',
+        transactionType: 'Payable Settlement',
         rawItem: t
       });
     });
@@ -1296,7 +1444,56 @@ export const getRawEntriesForAccount = (
   // 13. ACCRUED STAFF SALARIES & CAREGIVER FEES (2030)
   // ----------------------------------------------------
   else if (code === '2030') {
-    // Outstanding balance recorded for salaries
+    // A. Salary Accruals Recognized (Credit 2030 to record liability)
+    transactions.filter(t =>
+      t.purchaseType === 'SalaryAccrual' ||
+      (t.purchaseType === 'Accrual' && t.contraAccountCode === '2030')
+    ).forEach(t => {
+      const amt = safeNum(t.amount);
+      const expCode = t.ledgerAccountCode || '5010';
+      entries.push({
+        id: `sal-acc-cr-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `SAL-ACC-${t.id ? t.id.slice(-6).toUpperCase() : 'ACC'}`,
+        accountCode: '2030',
+        accountName: account.name,
+        counterAccountCode: expCode,
+        counterAccountName: findAccountName(expCode),
+        particulars: `${t.description || `Salary Accrued: ${t.salaryDetails?.staffName || 'Staff'} (${t.salaryDetails?.salaryMonth || ''})`}`,
+        paymentMode: 'Salary Accrual (Unpaid)',
+        debit: 0,
+        credit: amt,
+        transactionType: 'Salary Accrual',
+        rawItem: t
+      });
+    });
+
+    // B. Salary Settlements Paid (Debit 2030 to reduce/extinguish liability)
+    transactions.filter(t =>
+      t.purchaseType === 'SalarySettlement' ||
+      (t.purchaseType === 'AccrualSettlement' && t.ledgerAccountCode === '2030')
+    ).forEach(t => {
+      const amt = safeNum(t.amount);
+      const isCash = isCashMode(t.paymentMode);
+      const bankCode = isCash ? '1020' : '1010';
+      entries.push({
+        id: `sal-set-dr-${t.id || Math.random()}`,
+        date: t.date,
+        voucherNumber: `SAL-PAY-${t.id ? t.id.slice(-6).toUpperCase() : 'PAY'}`,
+        accountCode: '2030',
+        accountName: account.name,
+        counterAccountCode: bankCode,
+        counterAccountName: findAccountName(bankCode),
+        particulars: `${t.description || 'Salary Payment Settlement'}`,
+        paymentMode: t.paymentMode || 'Bank Transfer',
+        debit: amt,
+        credit: 0,
+        transactionType: 'Salary Payment',
+        rawItem: t
+      });
+    });
+
+    // C. Legacy fallback for historical partial salaries recorded before SalaryAccrual
     transactions.filter(t => t.purchaseType === 'Salary' && t.salaryDetails?.balanceDue && t.salaryDetails.balanceDue > 0).forEach(t => {
       const balDue = safeNum(t.salaryDetails?.balanceDue);
       entries.push({

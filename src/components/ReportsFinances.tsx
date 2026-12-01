@@ -21,7 +21,7 @@ import {
 import { getStaffSalaries, getAccruedExpenses, getCustomCategories } from '../services/accountingService';
 import { StaffSalary, AccruedExpense, CustomCategory } from '../types';
 import { StaffSalaryManager } from './StaffSalaryManager';
-import { AccrualManager } from './AccrualManager';
+import { PurchasePaymentManager } from './PurchasePaymentManager';
 import { CustomCategoryModal } from './CustomCategoryModal';
 import { CustomLedgerModal } from './CustomLedgerModal';
 import ExcelJS from 'exceljs';
@@ -55,7 +55,8 @@ import {
   isIncomeTx,
   isCashMode,
   calculateAssetDepreciationBreakdown,
-  getIndianFYInfo
+  getIndianFYInfo,
+  EXPENSE_CATEGORY_TO_CODE
 } from '../services/ledgerService';
 
 const COLORS = ['#4f46e5', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'];
@@ -81,6 +82,7 @@ const EXPENSE_CATEGORIES = [
   'Software & Subscriptions',
   'Cleaning & Hygiene',
   'Marketing & Outreach',
+  'Bank Charges',
   'Taxi & General Conveyance',
   'Documentation & Registration',
   'Canteen Expenses',
@@ -147,17 +149,44 @@ const ReportsFinances = () => {
   const [viewAssetModal, setViewAssetModal] = useState<FinanceTransaction | null>(null);
 
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialUrlTab = searchParams.get('tab');
+  const normalizeUrlTab = (raw: string | null) => (raw === 'purchases' ? 'accruals' : raw);
+  const initialUrlTab = normalizeUrlTab(searchParams.get('tab'));
   const validTabs = ['dashboard', 'pnl', 'balance', 'ledger', 'accounts', 'partners', 'receipts', 'cashflow', 'salaries', 'accruals', 'financial'] as const;
 
   // Tabs
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'pnl' | 'balance' | 'ledger' | 'accounts' | 'partners' | 'receipts' | 'cashflow' | 'salaries' | 'accruals' | 'financial'>(
+  const [activeTab, setActiveTabState] = useState<'dashboard' | 'pnl' | 'balance' | 'ledger' | 'accounts' | 'partners' | 'receipts' | 'cashflow' | 'salaries' | 'accruals' | 'financial'>(
     validTabs.includes(initialUrlTab as any) ? (initialUrlTab as any) : 'dashboard'
   );
 
   const [selectedLedgerAccountCode, setSelectedLedgerAccountCode] = useState<string | undefined>(
     searchParams.get('account') || undefined
   );
+
+  const setActiveTab = (tab: 'dashboard' | 'pnl' | 'balance' | 'ledger' | 'accounts' | 'partners' | 'receipts' | 'cashflow' | 'salaries' | 'accruals' | 'financial') => {
+    setActiveTabState(tab);
+    const nextParams = new URLSearchParams(searchParams);
+    if (tab === 'dashboard') {
+      nextParams.delete('tab');
+    } else if (tab === 'accruals') {
+      nextParams.set('tab', 'purchases');
+    } else {
+      nextParams.set('tab', tab);
+    }
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  useEffect(() => {
+    const normalized = normalizeUrlTab(searchParams.get('tab'));
+    if (normalized && validTabs.includes(normalized as any)) {
+      setActiveTabState(normalized as any);
+    } else if (!searchParams.get('tab')) {
+      setActiveTabState('dashboard');
+    }
+    const acct = searchParams.get('account');
+    if (acct) {
+      setSelectedLedgerAccountCode(acct);
+    }
+  }, [searchParams]);
 
   // Chart of Accounts general ledger state - Pre-initialized with all 32 system accounts
   const [accountsList, setAccountsList] = useState<ChartOfAccountItem[]>(() =>
@@ -499,6 +528,10 @@ const ReportsFinances = () => {
           assetDetails: assetInfo
         };
       } else {
+        const autoLedgerCode =
+          formTransactionType !== 'Income'
+            ? EXPENSE_CATEGORY_TO_CODE[formData.category] || undefined
+            : undefined;
         txToSave = {
           date: formData.date,
           type: formTransactionType === 'Income' ? 'Income' : 'Expense',
@@ -506,7 +539,7 @@ const ReportsFinances = () => {
           category: formData.category,
           amount: parsedAmount,
           paymentMode: formData.paymentMode || PAYMENT_MODES[0],
-          ledgerAccountCode: formData.ledgerAccountCode?.trim() || undefined,
+          ledgerAccountCode: formData.ledgerAccountCode?.trim() || autoLedgerCode,
           description: formData.referenceNumber?.trim()
             ? `${formData.description?.trim() || formData.category} (Ref: ${formData.referenceNumber.trim()})`
             : formData.description
@@ -859,13 +892,15 @@ const ReportsFinances = () => {
         };
       } else {
         // Operating Expense
+        const resolvedCat = editTxData.category || EXPENSE_CATEGORIES[0];
         updatedData = {
           date: editTxData.date,
           amount: parsedAmount,
-          category: editTxData.category || EXPENSE_CATEGORIES[0],
+          category: resolvedCat,
           paymentMode: editTxData.paymentMode || PAYMENT_MODES[0],
           type: 'Expense',
           purchaseType: 'Expense',
+          ledgerAccountCode: EXPENSE_CATEGORY_TO_CODE[resolvedCat] || transactionToEdit.ledgerAccountCode,
           description: editTxData.description.trim()
         };
       }
@@ -934,8 +969,18 @@ const ReportsFinances = () => {
       months[key] = { name: format(d, 'MMM'), income: 0, expense: 0, assets: 0 };
     }
     
-    // Add Fees as Income
+    // Add Fees as Income (using receiptHistory dates when present)
     fees.forEach(fee => {
+      if (fee.receiptHistory && fee.receiptHistory.length > 0) {
+        fee.receiptHistory.forEach(rec => {
+          if (!rec.date) return;
+          const key = rec.date.substring(0, 7);
+          if (months[key] && rec.amount > 0) {
+            months[key].income += safeNum(rec.amount);
+          }
+        });
+        return;
+      }
       if (!fee.dueDate) return;
       const key = fee.dueDate.substring(0, 7);
       if (months[key] && fee.amountPaid) {
@@ -1059,13 +1104,32 @@ const ReportsFinances = () => {
     const depositPaymentsByCategory: Record<string, number> = {};
 
     fees.forEach(f => {
+      const feeTypeName = f.customTypeName || f.type || 'Tuition Fee';
+      const label = `Fee Collection: ${feeTypeName}`;
+
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        f.receiptHistory.forEach(rec => {
+          if (cutoffDate && rec.date && rec.date > cutoffDate) return;
+          const amt = safeNum(rec.amount);
+          if (amt <= 0) return;
+          receiptsByCategory[label] = (receiptsByCategory[label] || 0) + amt;
+          totalReceipts += amt;
+          if (isCashPaymentMode(rec.paymentMode)) {
+            cashReceipts += amt;
+            cashReceiptsByCategory[`${feeTypeName} (Cash)`] = (cashReceiptsByCategory[`${feeTypeName} (Cash)`] || 0) + amt;
+          } else {
+            bankReceipts += amt;
+            bankReceiptsByCategory[`${feeTypeName} (Bank)`] = (bankReceiptsByCategory[`${feeTypeName} (Bank)`] || 0) + amt;
+          }
+        });
+        return;
+      }
+
       const feeDate = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '');
       if (cutoffDate && feeDate && feeDate > cutoffDate) return;
 
       const paid = safeNum(f.amountPaid);
       if (paid > 0) {
-        const feeTypeName = f.customTypeName || f.type || 'Tuition Fee';
-        const label = `Fee Collection: ${feeTypeName}`;
         receiptsByCategory[label] = (receiptsByCategory[label] || 0) + paid;
         totalReceipts += paid;
         if (isCashPaymentMode(f.paymentMode)) {
@@ -1133,7 +1197,17 @@ const ReportsFinances = () => {
         }
       } else if (t.purchaseType === 'AccrualSettlement') {
         // Settlement of previously accrued vendor/expense payable: actual cash/bank outflow without double-counting P&L
-        const label = 'Accrual Payable Settlements';
+        const label = 'Vendor Payable Settlements';
+        operatingPaymentsByCategory[label] = (operatingPaymentsByCategory[label] || 0) + amt;
+        totalOperatingPayments += amt;
+        if (isCash) {
+          cashOperatingPayments += amt;
+        } else {
+          bankOperatingPayments += amt;
+        }
+      } else if (t.purchaseType === 'SalarySettlement') {
+        // Settlement of previously accrued staff salary payable (#2030): cash/bank outflow without double-counting P&L
+        const label = 'Staff Salary Payments';
         operatingPaymentsByCategory[label] = (operatingPaymentsByCategory[label] || 0) + amt;
         totalOperatingPayments += amt;
         if (isCash) {
@@ -1142,7 +1216,7 @@ const ReportsFinances = () => {
           bankOperatingPayments += amt;
         }
       } else if (isExpenseTx(t)) {
-        if (t.purchaseType === 'Accrual') return; // Unpaid accrual liability - no cash outflow
+        if (t.purchaseType === 'Accrual' || t.purchaseType === 'SalaryAccrual') return; // Unpaid accrual liability - no cash outflow
         operatingPaymentsByCategory[t.category] = (operatingPaymentsByCategory[t.category] || 0) + amt;
         totalOperatingPayments += amt;
         if (isCash) {
@@ -1222,6 +1296,25 @@ const ReportsFinances = () => {
     
     // Calculate opening balance (all transactions before this month)
     fees.forEach(f => {
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        f.receiptHistory.forEach(rec => {
+          const amt = safeNum(rec.amount);
+          if (amt <= 0) return;
+          const isCash = isCashPaymentMode(rec.paymentMode);
+          const recDate = rec.date || '2026-01-01';
+          if (recDate < currentMonthPrefix) {
+            openingBalance += amt;
+            if (isCash) openingCashBalance += amt;
+            else openingBankBalance += amt;
+          } else if (recDate.startsWith(currentMonthPrefix)) {
+            inflows += amt;
+            if (isCash) cashInflows += amt;
+            else bankInflows += amt;
+          }
+        });
+        return;
+      }
+
       const paid = safeNum(f.amountPaid);
       const isCash = isCashPaymentMode(f.paymentMode);
       const feeDate = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '2026-01-01');
@@ -1255,7 +1348,7 @@ const ReportsFinances = () => {
           if (isCash) openingCashBalance += amt;
           else openingBankBalance += amt;
         } else {
-          if (t.purchaseType !== 'Accrual') {
+          if (t.purchaseType !== 'Accrual' && t.purchaseType !== 'SalaryAccrual') {
             openingBalance -= amt;
             if (isCash) openingCashBalance -= amt;
             else openingBankBalance -= amt;
@@ -1291,8 +1384,8 @@ const ReportsFinances = () => {
           capitalOutflows += amt;
           if (isCash) cashCapitalOutflows += amt;
           else bankCapitalOutflows += amt;
-        } else if (t.purchaseType === 'AccrualSettlement' || isExpenseTx(t)) {
-          if (t.purchaseType !== 'Accrual') {
+        } else if (t.purchaseType === 'AccrualSettlement' || t.purchaseType === 'SalarySettlement' || isExpenseTx(t)) {
+          if (t.purchaseType !== 'Accrual' && t.purchaseType !== 'SalaryAccrual') {
             operatingOutflows += amt;
             if (isCash) cashOperatingOutflows += amt;
             else bankOperatingOutflows += amt;
@@ -1398,8 +1491,14 @@ const ReportsFinances = () => {
     fees.forEach(f => {
       const feeDate = f.dueDate || (f.createdAt ? f.createdAt.split('T')[0] : '');
       if (feeDate && feeDate > endDate) return;
-      if (safeNum(f.amount) > safeNum(f.amountPaid)) {
-        accountsReceivable += (safeNum(f.amount) - safeNum(f.amountPaid));
+      let paidUpToEnd = safeNum(f.amountPaid);
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        paidUpToEnd = f.receiptHistory
+          .filter(rec => !rec.date || rec.date <= endDate)
+          .reduce((sum, rec) => sum + safeNum(rec.amount), 0);
+      }
+      if (safeNum(f.amount) > paidUpToEnd) {
+        accountsReceivable += (safeNum(f.amount) - paidUpToEnd);
       }
     });
 
@@ -1473,21 +1572,39 @@ const ReportsFinances = () => {
     const totalAssets = currentAssets + netFixedAssets;
     
     // Current Liabilities from pending Accruals (2010) and Accrued Staff Salaries (2030) up to endDate
-    const accountsPayable = accrualsList
-      .filter(a => {
-        const aDate = a.transactionDate || (a.createdAt ? a.createdAt.split('T')[0] : '');
-        if (aDate && aDate > endDate) return false;
-        return a.status !== 'Settled';
-      })
-      .reduce((sum, a) => sum + (a.balanceDue || 0), 0);
+    const getAccrualBalanceAsOf = (a: AccruedExpense) => {
+      const aDate = a.incurredDate || (a.createdAt ? a.createdAt.split('T')[0] : '');
+      if (aDate && aDate > endDate) return 0;
+      if (a.purchaseMode === 'Immediate') return 0;
+      const settledUpToEnd = (a.settlementHistory && a.settlementHistory.length > 0)
+        ? a.settlementHistory
+            .filter(st => !st.paymentDate || st.paymentDate <= endDate)
+            .reduce((sum, st) => sum + safeNum(st.amount), 0)
+        : safeNum(a.amountPaid);
+      return Math.max(0, safeNum(a.amount) - settledUpToEnd);
+    };
 
-    const accruedSalaries = salariesList
-      .filter(s => {
-        const sDate = s.paymentDate || (s.createdAt ? s.createdAt.split('T')[0] : '');
-        if (sDate && sDate > endDate) return false;
-        return s.status !== 'Paid' && s.status !== 'Advance';
-      })
-      .reduce((sum, s) => sum + (s.balanceDue || 0), 0);
+    const accountsPayable = accrualsList
+      .filter(a => (a.liabilityAccountCode || '2010') === '2010')
+      .reduce((sum, a) => sum + getAccrualBalanceAsOf(a), 0);
+
+    const accruedSalariesFromPayroll = salariesList
+      .reduce((sum, s) => {
+        const sDate = s.accrualDate || s.paymentDate || (s.createdAt ? s.createdAt.split('T')[0] : '');
+        if (sDate && sDate > endDate) return sum;
+        const paidUpToEnd = (s.paymentHistory && s.paymentHistory.length > 0)
+          ? s.paymentHistory
+              .filter(p => !p.paymentDate || p.paymentDate <= endDate)
+              .reduce((pSum, p) => pSum + safeNum(p.amount), 0)
+          : safeNum(s.amountPaid);
+        return sum + Math.max(0, safeNum(s.totalSalary) - paidUpToEnd);
+      }, 0);
+
+    const accruedSalariesFromAccruals = accrualsList
+      .filter(a => a.liabilityAccountCode === '2030')
+      .reduce((sum, a) => sum + getAccrualBalanceAsOf(a), 0);
+
+    const accruedSalaries = accruedSalariesFromPayroll + accruedSalariesFromAccruals;
 
     const liabilities = accountsPayable + accruedSalaries; // Current liabilities
     const equity = totalAssets - liabilities; // Assets = Liabilities + Equity
@@ -1601,14 +1718,24 @@ const ReportsFinances = () => {
       return d >= start && d <= end;
     };
 
-    // Revenue in period
+    // Revenue in period (using receiptHistory dates when present, with legacy fallback)
     let tuitionRevenue = 0;
     const feesByType: Record<string, number> = {};
     fees.forEach(f => {
+      const type = f.customTypeName || f.type || 'Monthly Tuition';
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        f.receiptHistory.forEach(rec => {
+          if (inRange(rec.date) && rec.amount > 0) {
+            const amt = safeNum(rec.amount);
+            tuitionRevenue += amt;
+            feesByType[type] = (feesByType[type] || 0) + amt;
+          }
+        });
+        return;
+      }
       if (inRange(f.dueDate) && f.amountPaid) {
         const amt = safeNum(f.amountPaid);
         tuitionRevenue += amt;
-        const type = f.customTypeName || f.type || 'Monthly Tuition';
         feesByType[type] = (feesByType[type] || 0) + amt;
       }
     });
@@ -1740,6 +1867,14 @@ const ReportsFinances = () => {
     // Prior Period calculations for comparison
     let priorRevenue = 0;
     fees.forEach(f => {
+      if (f.receiptHistory && f.receiptHistory.length > 0) {
+        f.receiptHistory.forEach(rec => {
+          if (inRange(rec.date, priorStartDate, priorEndDate) && rec.amount > 0) {
+            priorRevenue += safeNum(rec.amount);
+          }
+        });
+        return;
+      }
       if (inRange(f.dueDate, priorStartDate, priorEndDate) && f.amountPaid) {
         priorRevenue += safeNum(f.amountPaid);
       }
@@ -3117,7 +3252,7 @@ const ReportsFinances = () => {
             style={{ fontSize: `${elementFontSizes.buttonText}px` }}
           >
             <Users className="-ml-0.5 mr-1.5 h-4 w-4 text-indigo-600" />
-            + Staff Salary
+            + Salary Accrual
           </button>
           <button
             onClick={() => setActiveTab('accruals')}
@@ -3125,7 +3260,7 @@ const ReportsFinances = () => {
             style={{ fontSize: `${elementFontSizes.buttonText}px` }}
           >
             <Clock className="-ml-0.5 mr-1.5 h-4 w-4 text-amber-600" />
-            + Accrual Entry
+            + Purchase & Payment
           </button>
           <button
             onClick={() => handleOpenAddForm('Expense')}
@@ -3348,7 +3483,7 @@ const ReportsFinances = () => {
             } whitespace-nowrap pb-3.5 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors focus:outline-none`}
           >
             <Users className="h-4 w-4 text-indigo-600" />
-            Staff Salaries
+            Salary Accrual & Payment
             {salariesList.filter(s => s.status !== 'Paid' && s.status !== 'Advance').length > 0 && (
               <span className="ml-1 bg-rose-50 text-rose-700 text-xs px-2 py-0.5 rounded-full font-bold border border-rose-200">
                 {salariesList.filter(s => s.status !== 'Paid' && s.status !== 'Advance').length}
@@ -3364,7 +3499,7 @@ const ReportsFinances = () => {
             } whitespace-nowrap pb-3.5 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors focus:outline-none`}
           >
             <Clock className="h-4 w-4 text-amber-600" />
-            Accruals & Payables
+            Purchase & Payment
             {accrualsList.filter(a => a.status !== 'Settled').length > 0 && (
               <span className="ml-1 bg-amber-50 text-amber-700 text-xs px-2 py-0.5 rounded-full font-bold border border-amber-200">
                 {accrualsList.filter(a => a.status !== 'Settled').length}
@@ -3867,7 +4002,18 @@ const ReportsFinances = () => {
                       <select
                         required
                         value={formData.category}
-                        onChange={e => setFormData({ ...formData, category: e.target.value })}
+                        onChange={e => {
+                          const selectedCat = e.target.value;
+                          const mappedLedger =
+                            formTransactionType !== 'Income'
+                              ? EXPENSE_CATEGORY_TO_CODE[selectedCat] || ''
+                              : '';
+                          setFormData({
+                            ...formData,
+                            category: selectedCat,
+                            ledgerAccountCode: mappedLedger
+                          });
+                        }}
                         className="mt-1 block w-full rounded-md border-gray-300 py-2 px-3 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm border bg-white"
                       >
                         {(formTransactionType === 'Income' 
@@ -7169,9 +7315,9 @@ const ReportsFinances = () => {
         />
       )}
 
-      {/* TAB: ACCRUALS & OUTSTANDING PAYABLES */}
+      {/* TAB: PURCHASE & PAYMENT (ACCRUALS & PAYABLES) */}
       {activeTab === 'accruals' && (
-        <AccrualManager
+        <PurchasePaymentManager
           accruals={accrualsList}
           accounts={accountsList}
           customCategories={customCategoriesList}

@@ -731,9 +731,9 @@ export const calculateAccountLedgerBalances = (
     }
   });
 
-  // 2010 - Accounts Payable (Accrued Liabilities)
-  const accrualTxs = transactions.filter(t => t.purchaseType === 'Accrual');
-  const settlementTxs = transactions.filter(t => t.purchaseType === 'AccrualSettlement');
+  // 2010 - Accounts Payable (Accrued Vendor Liabilities)
+  const accrualTxs = transactions.filter(t => t.purchaseType === 'Accrual' && (t.contraAccountCode || '2010') === '2010');
+  const settlementTxs = transactions.filter(t => t.purchaseType === 'AccrualSettlement' && (t.ledgerAccountCode || '2010') === '2010');
   const totalAccrued = accrualTxs.reduce((sum, t) => sum + (t.amount || 0), 0);
   const totalSettled = settlementTxs.reduce((sum, t) => sum + (t.amount || 0), 0);
   const outstandingPayables = Math.max(0, totalAccrued - totalSettled);
@@ -745,20 +745,36 @@ export const calculateAccountLedgerBalances = (
     result['2010'].entryCount = accrualTxs.length + settlementTxs.length;
   }
 
-  // 2030 - Accrued Staff Salaries
-  const salaryTxsWithDue = transactions.filter(t => t.purchaseType === 'Salary' && t.salaryDetails?.balanceDue && t.salaryDetails.balanceDue > 0);
-  const outstandingSalaries = salaryTxsWithDue.reduce((sum, t) => sum + (t.salaryDetails?.balanceDue || 0), 0);
+  // 2030 - Accrued Staff Salaries (SalaryAccrual + 2030 Accruals less SalarySettlement + 2030 Settlements + legacy fallback)
+  const salaryAccrualTxs = transactions.filter(t =>
+    t.purchaseType === 'SalaryAccrual' ||
+    (t.purchaseType === 'Accrual' && t.contraAccountCode === '2030')
+  );
+  const salarySettlementTxs = transactions.filter(t =>
+    t.purchaseType === 'SalarySettlement' ||
+    (t.purchaseType === 'AccrualSettlement' && t.ledgerAccountCode === '2030')
+  );
+  const legacySalaryTxsWithDue = transactions.filter(t => t.purchaseType === 'Salary' && t.salaryDetails?.balanceDue && t.salaryDetails.balanceDue > 0);
+  const totalSalaryAccrued =
+    salaryAccrualTxs.reduce((sum, t) => sum + (t.amount || 0), 0) +
+    legacySalaryTxsWithDue.reduce((sum, t) => sum + (t.salaryDetails?.balanceDue || 0), 0);
+  const totalSalarySettled = salarySettlementTxs.reduce((sum, t) => sum + (t.amount || 0), 0);
+  const outstandingSalaries = Math.max(0, totalSalaryAccrued - totalSalarySettled);
+
   if (result['2030']) {
     result['2030'].balance = outstandingSalaries;
-    result['2030'].creditTotal = outstandingSalaries;
-    result['2030'].entryCount = salaryTxsWithDue.length;
+    result['2030'].creditTotal = totalSalaryAccrued;
+    result['2030'].debitTotal = totalSalarySettled;
+    result['2030'].entryCount = salaryAccrualTxs.length + salarySettlementTxs.length + legacySalaryTxsWithDue.length;
   }
 
-  // 5000 Expenses: map transactions (strictly excludes contra transfers, cash deposits, cash withdrawals)
+  // 5000 Expenses: map transactions (strictly excludes contra transfers, settlements, cash deposits, cash withdrawals)
   const expenseTransactions = transactions.filter(isExpenseTx);
   
   const expenseCategoryToCode: Record<string, string> = {
     'Salaries': '5010',
+    'Salary': '5010',
+    'Staff Salaries': '5010',
     'Salaries & Staff Welfare': '5010',
     'Rent': '5020',
     'Rent & Premises': '5020',
@@ -766,6 +782,7 @@ export const calculateAccountLedgerBalances = (
     'Utilities & Electricity': '5030',
     'Supplies': '5040',
     'Learning Consumables, Toys & Craft Materials': '5040',
+    'Office & Printing Supplies': '5040',
     'Food & Snacks': '5050',
     'Food, Snacks & Child Nutrition': '5050',
     'Maintenance': '5060',
@@ -778,6 +795,7 @@ export const calculateAccountLedgerBalances = (
     'Training': '5090',
     'Staff Welfare & Training': '5090',
     'Bank Charges': '5100',
+    'Bank Charges & Fees': '5100',
     'Taxi & General Conveyance': '5130',
     'Conveyance': '5130',
     'Documentation & Registration': '5140',
@@ -795,7 +813,7 @@ export const calculateAccountLedgerBalances = (
   };
 
   expenseTransactions.forEach(tx => {
-    const code = tx.ledgerAccountCode || expenseCategoryToCode[tx.category] || (tx.purchaseType === 'Salary' ? '5010' : '5040');
+    const code = tx.ledgerAccountCode || expenseCategoryToCode[tx.category] || (tx.purchaseType === 'Salary' || tx.purchaseType === 'SalaryAccrual' ? '5010' : '5040');
     if (result[code]) {
       result[code].balance += tx.amount;
       result[code].debitTotal += tx.amount;

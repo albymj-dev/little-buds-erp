@@ -1,31 +1,42 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { getFees, getStudents, addFee, updateFeeStatus, deleteFee } from '../services/api';
-import { Fee, Student, FeeBillingBasis } from '../types';
+import { useSearchParams } from 'react-router-dom';
+import { getFees, getStudents, addFee, deleteFee, getFeeReceipts } from '../services/api';
+import { Fee, Student, FeeBillingBasis, FeeReceipt } from '../types';
 import { 
   Receipt, AlertCircle, CheckCircle, Clock, Download, Printer, Trash2, 
-  Settings, Eye, Landmark, Banknote, X, Check, Timer, Sparkles, 
-  StickyNote, Search, Filter, MapPin, Calendar, HelpCircle, Layers,
-  ChevronDown, ArrowRight, Pencil, MessageSquare, Plus
+  Settings, Eye, Landmark, Banknote, X, Timer, Sparkles, 
+  StickyNote, Search, MapPin, Calendar, Layers,
+  Pencil, MessageSquare, Plus, ArrowRightLeft, FileText
 } from 'lucide-react';
-import { format } from 'date-fns';
 import { formatDate } from '../utils/dateUtils';
 import DeleteConfirmModal from './DeleteConfirmModal';
 import { ToastContainer, ToastMessage } from './Toast';
 import InvoicePreviewModal from './InvoicePreviewModal';
 import { InvoiceEditModal } from './InvoiceEditModal';
+import { FeeReceiptsManager } from './FeeReceiptsManager';
+import { ParentStatementsManager } from './ParentStatementsManager';
 import { 
   InvoiceSettings, 
   defaultInvoiceSettings, 
   generateInvoicePdf, 
-  printInvoiceDocument,
   openInvoicePrintWindow,
   normalizeWhatsAppNumber,
   formatWhatsAppInvoiceMessage
 } from '../utils/invoicePdf';
 
 const FeeManagement = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const resolveTabFromUrl = (raw: string | null): 'assigned' | 'receipts' | 'statements' => {
+    if (raw === 'receipts') return 'receipts';
+    if (raw === 'statements') return 'statements';
+    return 'assigned';
+  };
+  const [activeTab, setActiveTab] = useState<'assigned' | 'receipts' | 'statements'>(
+    resolveTabFromUrl(searchParams.get('tab'))
+  );
   const [fees, setFees] = useState<Fee[]>([]);
   const [students, setStudents] = useState<Student[]>([]);
+  const [receipts, setReceipts] = useState<FeeReceipt[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAddForm, setShowAddForm] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -36,11 +47,22 @@ const FeeManagement = () => {
   const [isDeleting, setIsDeleting] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Payment Recording Modal State
-  const [payingFee, setPayingFee] = useState<Fee | null>(null);
-  const [payingMode, setPayingMode] = useState<string>('Bank Transfer');
-  const [payingAmount, setPayingAmount] = useState<number>(0);
-  const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
+  // Pre-selection when navigating from an assigned fee row to Receipts allocation
+  const [preselectedStudentId, setPreselectedStudentId] = useState<string | undefined>(undefined);
+  const [preselectedFeeId, setPreselectedFeeId] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    setActiveTab(resolveTabFromUrl(searchParams.get('tab')));
+  }, [searchParams]);
+
+  const switchTab = (tab: 'assigned' | 'receipts' | 'statements') => {
+    setActiveTab(tab);
+    if (tab === 'receipts' || tab === 'statements') {
+      setSearchParams({ tab });
+    } else {
+      setSearchParams({});
+    }
+  };
 
   // Fee Assigning Section State
   const [billingBasis, setBillingBasis] = useState<FeeBillingBasis>('fixed');
@@ -213,12 +235,14 @@ const FeeManagement = () => {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [feesData, studentsData] = await Promise.all([
+      const [feesData, studentsData, receiptsData] = await Promise.all([
         getFees(),
-        getStudents()
+        getStudents(),
+        getFeeReceipts()
       ]);
       setFees(feesData);
       setStudents(studentsData);
+      setReceipts(receiptsData);
     } catch (error) {
       console.error("Failed to load fee data", error);
     } finally {
@@ -311,32 +335,10 @@ const FeeManagement = () => {
     }
   };
 
-  const handleUpdateStatus = async (feeId: string, newStatus: Fee['status'], amountPaid: number, paymentMode?: string) => {
-    try {
-      await updateFeeStatus(feeId, newStatus, amountPaid, paymentMode);
-      loadData();
-    } catch (error) {
-      console.error("Failed to update status", error);
-    }
-  };
-
-  const handleConfirmPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!payingFee?.id) return;
-    setIsSubmittingPayment(true);
-    try {
-      const isFull = payingAmount >= payingFee.amount;
-      const newStatus = isFull ? 'Paid' : 'Partially Paid';
-      await updateFeeStatus(payingFee.id, newStatus, payingAmount, payingMode);
-      addToast('success', `Recorded payment of ₹${payingAmount} via ${payingMode} for ${payingFee.studentName}.`);
-      setPayingFee(null);
-      loadData();
-    } catch (error) {
-      console.error("Failed to record payment", error);
-      addToast('error', 'Failed to update payment. Please try again.');
-    } finally {
-      setIsSubmittingPayment(false);
-    }
+  const handleAllocateReceiptForFee = (fee: Fee) => {
+    setPreselectedStudentId(fee.studentId);
+    setPreselectedFeeId(fee.id);
+    switchTab('receipts');
   };
 
   const handleDeleteConfirm = async () => {
@@ -458,10 +460,12 @@ const FeeManagement = () => {
     <div className="py-6 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto w-full">
       <div className="sm:flex sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900">Fee Management & Dues Tracker</h1>
-          <p className="mt-2 text-sm text-gray-700">Manage monthly tuition, activity & care sessions, and track payments.</p>
+          <h1 className="text-2xl font-bold text-gray-900">Fee Management & Receipts</h1>
+          <p className="mt-1.5 text-sm text-gray-600">
+            Assign tuition, hourly daycare, or per-session fees and record student receipts allocated against invoices.
+          </p>
         </div>
-        <div className="mt-4 sm:mt-0 sm:flex-none flex space-x-3">
+        <div className="mt-4 sm:mt-0 sm:flex-none flex flex-wrap gap-2.5">
           <button
             onClick={() => setShowSettings(!showSettings)}
             className="inline-flex items-center justify-center rounded-xl border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-700 shadow-xs hover:bg-stone-50 focus:outline-none focus:ring-2 focus:ring-[#74B72E] focus:ring-offset-2 sm:w-auto"
@@ -470,14 +474,91 @@ const FeeManagement = () => {
             Invoice Settings
           </button>
           <button
-            onClick={() => setShowAddForm(!showAddForm)}
+            onClick={() => {
+              if (activeTab !== 'assigned') switchTab('assigned');
+              setShowAddForm(prev => (activeTab === 'assigned' ? !prev : true));
+            }}
             className="inline-flex items-center justify-center rounded-xl border border-transparent bg-[#558B2F] px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-[#436D25] focus:outline-none focus:ring-2 focus:ring-[#558B2F] focus:ring-offset-2 sm:w-auto transition-colors"
           >
-            <Receipt className="h-4 w-4 mr-2" />
+            <Plus className="h-4 w-4 mr-1.5" />
             Assign Fee
           </button>
         </div>
       </div>
+
+      {/* Primary Section Tabs: Assigned Fees vs Receipts vs Parent Statements */}
+      <div className="mt-6 border-b border-stone-200 flex items-center gap-6 overflow-x-auto">
+        <button
+          type="button"
+          onClick={() => switchTab('assigned')}
+          className={`pb-3 text-sm font-bold border-b-2 transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeTab === 'assigned'
+              ? 'border-[#558B2F] text-[#436D25]'
+              : 'border-transparent text-stone-500 hover:text-stone-800'
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          <span>Assigned Fees & Invoices</span>
+          <span className="text-xs font-semibold text-stone-500 tabular-nums">({fees.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => switchTab('receipts')}
+          className={`pb-3 text-sm font-bold border-b-2 transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeTab === 'receipts'
+              ? 'border-emerald-600 text-emerald-700'
+              : 'border-transparent text-stone-500 hover:text-stone-800'
+          }`}
+        >
+          <Receipt className="w-4 h-4" />
+          <span>Receipts & Fee Allocation</span>
+          <span className="text-xs font-semibold text-stone-500 tabular-nums">({receipts.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => switchTab('statements')}
+          className={`pb-3 text-sm font-bold border-b-2 transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeTab === 'statements'
+              ? 'border-[#558B2F] text-[#436D25]'
+              : 'border-transparent text-stone-500 hover:text-stone-800'
+          }`}
+        >
+          <FileText className="w-4 h-4" />
+          <span>Parent Statements</span>
+          <span className="text-xs font-semibold text-stone-500 tabular-nums">({students.length})</span>
+        </button>
+      </div>
+
+      {activeTab === 'receipts' ? (
+        <div className="mt-6">
+          <FeeReceiptsManager
+            fees={fees}
+            students={students}
+            receipts={receipts}
+            preselectedStudentId={preselectedStudentId}
+            preselectedFeeId={preselectedFeeId}
+            onClearPreselection={() => {
+              setPreselectedStudentId(undefined);
+              setPreselectedFeeId(undefined);
+            }}
+            onRefresh={loadData}
+            onToast={addToast}
+          />
+        </div>
+      ) : activeTab === 'statements' ? (
+        <div className="mt-6">
+          <ParentStatementsManager
+            fees={fees}
+            students={students}
+            receipts={receipts}
+            invoiceSettings={invoiceSettings}
+            onToast={addToast}
+          />
+        </div>
+      ) : (
+        <>
 
       {showSettings && (
         <div className="mt-6 bg-gray-50 p-4 rounded-lg border border-gray-200">
@@ -1388,15 +1469,12 @@ const FeeManagement = () => {
                               </button>
                               {fee.status !== 'Paid' && (
                                 <button 
-                                  onClick={() => {
-                                    setPayingFee(fee);
-                                    setPayingAmount(fee.amount - (fee.amountPaid || 0));
-                                    setPayingMode(fee.paymentMode || 'Bank Transfer');
-                                  }} 
-                                  className="inline-flex items-center px-2.5 py-1 text-xs font-semibold rounded-md text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 transition-colors"
-                                  title="Record payment with Bank vs Cash option"
+                                  onClick={() => handleAllocateReceiptForFee(fee)} 
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-md text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 transition-colors"
+                                  title="Record & allocate a fee receipt against this invoice"
                                 >
-                                  Mark Paid
+                                  <ArrowRightLeft className="w-3.5 h-3.5" />
+                                  Allocate Receipt
                                 </button>
                               )}
                               <button 
@@ -1440,10 +1518,6 @@ const FeeManagement = () => {
             setFees(prev => prev.map(f => f.id === updatedFee.id ? updatedFee : f));
             setSelectedFeeForPreview(updatedFee);
           }}
-          onMarkPaid={(feeId, amount) => {
-            handleUpdateStatus(feeId, 'Paid', amount);
-            setSelectedFeeForPreview(prev => prev ? { ...prev, status: 'Paid', amountPaid: amount } : null);
-          }}
         />
       )}
 
@@ -1461,124 +1535,7 @@ const FeeManagement = () => {
           }}
         />
       )}
-
-      {/* Record Payment Modal */}
-      {payingFee && (
-        <div className="fixed inset-0 bg-stone-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl border border-stone-200">
-            <div className="flex items-center justify-between border-b pb-3 mb-4">
-              <div>
-                <h3 className="text-lg font-bold text-stone-900">Record Fee Payment</h3>
-                <p className="text-xs text-stone-500">{payingFee.studentName} • {payingFee.type}</p>
-              </div>
-              <button 
-                onClick={() => setPayingFee(null)}
-                className="text-stone-400 hover:text-stone-600 p-1 rounded-lg hover:bg-stone-100"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleConfirmPayment} className="space-y-4">
-              <div className="bg-stone-50 rounded-xl p-3 text-xs flex justify-between items-center border border-stone-200">
-                <span className="text-stone-600 font-medium">Total Bill: ₹{payingFee.amount}</span>
-                <span className="font-bold text-stone-900">
-                  Remaining Due: ₹{Math.max(0, payingFee.amount - (payingFee.amountPaid || 0))}
-                </span>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Amount Received (₹)
-                </label>
-                <input
-                  type="number"
-                  required
-                  min="1"
-                  max={payingFee.amount}
-                  value={payingAmount}
-                  onChange={(e) => setPayingAmount(Number(e.target.value))}
-                  className="w-full text-lg font-bold text-stone-900 px-3 py-2 rounded-xl border border-stone-300 focus:outline-none focus:ring-2 focus:ring-[#74B72E]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
-                  Deposit Channel (Bank vs Cash)
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setPayingMode('Bank Transfer')}
-                    className={`p-3 rounded-xl border text-left flex flex-col items-start transition-all ${
-                      payingMode !== 'Cash' 
-                        ? 'border-blue-600 bg-blue-50/70 text-blue-950 font-bold ring-2 ring-blue-500/30' 
-                        : 'border-stone-200 hover:bg-stone-50 text-stone-700'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-blue-800">
-                      <Landmark className="w-4 h-4 text-blue-600" />
-                      <span>Bank / Online</span>
-                    </div>
-                    <span className="text-[11px] text-stone-500 mt-1">Direct to Bank Account</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPayingMode('Cash')}
-                    className={`p-3 rounded-xl border text-left flex flex-col items-start transition-all ${
-                      payingMode === 'Cash' 
-                        ? 'border-emerald-600 bg-emerald-50/70 text-emerald-950 font-bold ring-2 ring-emerald-500/30' 
-                        : 'border-stone-200 hover:bg-stone-50 text-stone-700'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-800">
-                      <Banknote className="w-4 h-4 text-emerald-600" />
-                      <span>Physical Cash</span>
-                    </div>
-                    <span className="text-[11px] text-stone-500 mt-1">Cash in hand drawer</span>
-                  </button>
-                </div>
-
-                {/* Specific payment mode sub-selector if Bank is selected */}
-                {payingMode !== 'Cash' && (
-                  <div className="mt-2.5">
-                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">Specific Method</label>
-                    <select
-                      value={payingMode}
-                      onChange={(e) => setPayingMode(e.target.value)}
-                      className="w-full text-xs rounded-lg border border-stone-300 py-1.5 px-2.5 bg-white text-stone-800"
-                    >
-                      <option value="Bank Transfer">Bank Transfer (NEFT/IMPS/RTGS)</option>
-                      <option value="UPI">UPI / GPay / PhonePe / Paytm</option>
-                      <option value="Cheque">Bank Cheque</option>
-                      <option value="Direct Bank Deposit">Direct Cash Deposit at Bank Branch</option>
-                      <option value="Demand Draft">Demand Draft (DD)</option>
-                    </select>
-                  </div>
-                )}
-              </div>
-
-              <div className="pt-2 flex justify-end gap-2 border-t border-stone-200">
-                <button
-                  type="button"
-                  onClick={() => setPayingFee(null)}
-                  className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-xl transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmittingPayment || payingAmount <= 0}
-                  className="px-5 py-2 text-xs font-bold text-white bg-[#558B2F] hover:bg-[#436D25] rounded-xl shadow-sm transition-colors flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <Check className="w-4 h-4" />
-                  {isSubmittingPayment ? 'Recording...' : `Confirm & Record ₹${payingAmount}`}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        </>
       )}
 
       <DeleteConfirmModal

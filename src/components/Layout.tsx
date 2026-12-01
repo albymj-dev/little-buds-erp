@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Outlet, Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useTypography } from '../contexts/TypographyContext';
-import { LayoutDashboard, Users, CreditCard, CalendarCheck, LogOut, Menu, X, BarChart2, Activity, Palette, KeyRound } from 'lucide-react';
+import { LayoutDashboard, Users, CreditCard, CalendarCheck, LogOut, Menu, X, BarChart2, Activity, Palette, KeyRound, Receipt, ShoppingBag, Wallet, FileText } from 'lucide-react';
 import { LittleBudsBrandHeader, LittleBudsLogo } from './Logo';
 import { TypographyCustomizerModal } from './TypographyCustomizerModal';
 import { AccountSettingsModal } from './AccountSettingsModal';
@@ -21,13 +21,53 @@ const Layout = () => {
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  const currentTabParam = new URLSearchParams(location.search).get('tab');
+
   const navigation = [
-    { name: 'Dashboard', href: '/', icon: LayoutDashboard },
-    { name: 'Students', href: '/students', icon: Users },
-    { name: 'Attendance', href: '/attendance', icon: CalendarCheck },
-    { name: 'Fees & Dues', href: '/fees', icon: CreditCard },
-    { name: 'Reports & Finances', href: '/reports', icon: BarChart2 },
-    { name: 'Activity Log', href: '/activity', icon: Activity },
+    { name: 'Dashboard', href: '/', icon: LayoutDashboard, match: () => location.pathname === '/' },
+    { name: 'Students', href: '/students', icon: Users, match: () => location.pathname === '/students' },
+    { name: 'Attendance', href: '/attendance', icon: CalendarCheck, match: () => location.pathname === '/attendance' },
+    {
+      name: 'Fees & Invoices',
+      href: '/fees',
+      icon: CreditCard,
+      match: () => location.pathname === '/fees' && currentTabParam !== 'receipts' && currentTabParam !== 'statements',
+    },
+    {
+      name: 'Fee Receipts',
+      href: '/fees?tab=receipts',
+      icon: Receipt,
+      match: () => location.pathname === '/fees' && currentTabParam === 'receipts',
+    },
+    {
+      name: 'Parent Statements',
+      href: '/fees?tab=statements',
+      icon: FileText,
+      match: () => location.pathname === '/fees' && currentTabParam === 'statements',
+    },
+    {
+      name: 'Purchase & Payment',
+      href: '/reports?tab=purchases',
+      icon: ShoppingBag,
+      match: () => location.pathname === '/reports' && (currentTabParam === 'purchases' || currentTabParam === 'accruals'),
+    },
+    {
+      name: 'Salary Accrual & Payment',
+      href: '/reports?tab=salaries',
+      icon: Wallet,
+      match: () => location.pathname === '/reports' && currentTabParam === 'salaries',
+    },
+    {
+      name: 'Reports & Finances',
+      href: '/reports',
+      icon: BarChart2,
+      match: () =>
+        location.pathname === '/reports' &&
+        currentTabParam !== 'purchases' &&
+        currentTabParam !== 'accruals' &&
+        currentTabParam !== 'salaries',
+    },
+    { name: 'Activity Log', href: '/activity', icon: Activity, match: () => location.pathname === '/activity' },
   ];
 
   return (
@@ -58,7 +98,7 @@ const Layout = () => {
         <div className="flex flex-col flex-1 overflow-y-auto px-4 py-4">
           <nav className="flex-1 space-y-1.5">
             {navigation.map((item) => {
-              const isActive = location.pathname === item.href;
+              const isActive = item.match();
               return (
                 <Link
                   key={item.name}

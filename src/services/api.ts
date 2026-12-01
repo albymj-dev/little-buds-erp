@@ -1,6 +1,6 @@
 import { collection, doc, getDoc, getDocs, setDoc, updateDoc, addDoc, deleteDoc, query, where, orderBy, limit } from 'firebase/firestore';
 import { db, auth } from '../firebase';
-import { Student, Fee, Attendance, FinanceTransaction, ActivityLog } from '../types';
+import { Student, Fee, Attendance, FinanceTransaction, ActivityLog, FeeReceipt, FeeReceiptHistoryEntry } from '../types';
 
 /**
  * Recursively removes all keys with undefined values from an object or array.
@@ -129,6 +129,204 @@ export const updateFee = async (id: string, data: Partial<Fee>): Promise<void> =
   await logActivity('Updated Invoice / Fee', `Edited invoice for ${data.studentName || id} (Amount: ₹${data.amount ?? 'N/A'})`);
 };
 
+// Fee Receipts & Allocation
+const STORAGE_FEE_RECEIPTS_KEY = 'little_buds_fee_receipts_v1';
+
+export const getFeeReceipts = async (): Promise<FeeReceipt[]> => {
+  try {
+    const q = query(collection(db, 'feeReceipts'), orderBy('receiptDate', 'desc'));
+    const snapshot = await getDocs(q);
+    if (!snapshot.empty) {
+      const items = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as FeeReceipt));
+      try {
+        localStorage.setItem(STORAGE_FEE_RECEIPTS_KEY, JSON.stringify(items));
+      } catch {
+        // ignore storage quota errors
+      }
+      return items;
+    }
+  } catch (error) {
+    console.warn('Firestore feeReceipts fetch fallback:', error);
+  }
+
+  try {
+    const cached = localStorage.getItem(STORAGE_FEE_RECEIPTS_KEY);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // fallback
+  }
+
+  return [];
+};
+
+export const addFeeReceipt = async (
+  receiptData: Omit<FeeReceipt, 'id' | 'createdAt' | 'updatedAt'>
+): Promise<FeeReceipt> => {
+  const totalAmount = Number(receiptData.totalAmount) || 0;
+  if (totalAmount <= 0) {
+    throw new Error('Receipt amount must be greater than ₹0.');
+  }
+
+  const validAllocations = (receiptData.allocations || []).filter(a => Number(a.allocatedAmount) > 0);
+  if (validAllocations.length === 0) {
+    throw new Error('Please allocate the receipt amount to at least one assigned fee.');
+  }
+
+  const allocatedTotal = validAllocations.reduce((sum, a) => sum + Number(a.allocatedAmount), 0);
+  if (allocatedTotal > totalAmount + 0.01) {
+    throw new Error('Total allocated amount cannot exceed the total receipt amount.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const receiptPayload: Omit<FeeReceipt, 'id'> = removeUndefinedFields({
+    ...receiptData,
+    totalAmount,
+    allocatedTotal,
+    unallocatedAmount: Math.max(0, Number((totalAmount - allocatedTotal).toFixed(2))),
+    allocations: validAllocations.map(a => ({
+      ...a,
+      allocatedAmount: Number(a.allocatedAmount)
+    })),
+    createdAt: nowIso,
+    updatedAt: nowIso
+  });
+
+  let receiptId = `rcp-${Date.now()}`;
+  try {
+    const docRef = await addDoc(collection(db, 'feeReceipts'), receiptPayload);
+    receiptId = docRef.id;
+  } catch (error) {
+    console.warn('Firestore addFeeReceipt fallback to local:', error);
+  }
+
+  // Update each allocated Fee record with new amountPaid, status, paymentMode, and receiptHistory
+  for (const alloc of validAllocations) {
+    try {
+      const feeRef = doc(db, 'fees', alloc.feeId);
+      const feeSnap = await getDoc(feeRef);
+      if (feeSnap.exists()) {
+        const feeData = feeSnap.data() as Fee;
+        const currentPaid = Number(feeData.amountPaid) || 0;
+        const feeTotal = Number(feeData.amount) || 0;
+        const newAmountPaid = Math.min(feeTotal, Number((currentPaid + alloc.allocatedAmount).toFixed(2)));
+        const newStatus: Fee['status'] = newAmountPaid >= feeTotal - 0.01 ? 'Paid' : 'Partially Paid';
+
+        const existingHistory: FeeReceiptHistoryEntry[] = Array.isArray(feeData.receiptHistory)
+          ? [...feeData.receiptHistory]
+          : [];
+
+        // If this fee previously had legacy direct payments before receipts existed, preserve that historical payment
+        // so receiptHistory sum always equals fee.amountPaid for accurate accounting!
+        if (existingHistory.length === 0 && currentPaid > 0) {
+          existingHistory.push({
+            receiptId: `legacy-${alloc.feeId}`,
+            receiptNumber: `LEGACY-${alloc.feeId.slice(-6).toUpperCase()}`,
+            date: feeData.dueDate || (feeData.createdAt ? feeData.createdAt.split('T')[0] : receiptData.receiptDate),
+            amount: currentPaid,
+            paymentMode: feeData.paymentMode || 'Bank Transfer'
+          });
+        }
+
+        existingHistory.push(removeUndefinedFields({
+          receiptId,
+          receiptNumber: receiptData.receiptNumber,
+          date: receiptData.receiptDate,
+          amount: Number(alloc.allocatedAmount),
+          paymentMode: receiptData.paymentMode,
+          referenceNumber: receiptData.referenceNumber
+        }));
+
+        await updateDoc(feeRef, removeUndefinedFields({
+          amountPaid: newAmountPaid,
+          status: newStatus,
+          paymentMode: receiptData.paymentMode,
+          receiptHistory: existingHistory,
+          updatedAt: nowIso
+        }));
+      }
+    } catch (feeErr) {
+      console.error(`Failed to update fee ${alloc.feeId} during receipt allocation:`, feeErr);
+      throw feeErr;
+    }
+  }
+
+  const savedReceipt: FeeReceipt = { id: receiptId, ...receiptPayload };
+  try {
+    const existing = await getFeeReceipts();
+    const updated = [savedReceipt, ...existing.filter(r => r.id !== receiptId)];
+    localStorage.setItem(STORAGE_FEE_RECEIPTS_KEY, JSON.stringify(updated));
+  } catch {
+    // ignore storage errors
+  }
+
+  await logActivity(
+    'Recorded Fee Receipt',
+    `Receipt ${receiptData.receiptNumber} of ₹${totalAmount} from ${receiptData.studentName} (${receiptData.paymentMode}) allocated across ${validAllocations.length} fee(s)`
+  );
+
+  return savedReceipt;
+};
+
+export const deleteFeeReceipt = async (receipt: FeeReceipt): Promise<void> => {
+  if (!receipt.id) return;
+  const nowIso = new Date().toISOString();
+
+  // Reverse allocation on each linked fee record
+  for (const alloc of receipt.allocations || []) {
+    try {
+      const feeRef = doc(db, 'fees', alloc.feeId);
+      const feeSnap = await getDoc(feeRef);
+      if (feeSnap.exists()) {
+        const feeData = feeSnap.data() as Fee;
+        const currentPaid = Number(feeData.amountPaid) || 0;
+        const newAmountPaid = Math.max(0, Number((currentPaid - Number(alloc.allocatedAmount)).toFixed(2)));
+        const feeTotal = Number(feeData.amount) || 0;
+        const newStatus: Fee['status'] =
+          newAmountPaid >= feeTotal - 0.01
+            ? 'Paid'
+            : newAmountPaid > 0
+            ? 'Partially Paid'
+            : 'Pending';
+
+        const updatedHistory = (feeData.receiptHistory || []).filter(h => h.receiptId !== receipt.id);
+
+        await updateDoc(feeRef, removeUndefinedFields({
+          amountPaid: newAmountPaid,
+          status: newStatus,
+          receiptHistory: updatedHistory,
+          updatedAt: nowIso
+        }));
+      }
+    } catch (err) {
+      console.warn(`Failed to reverse allocation on fee ${alloc.feeId}:`, err);
+    }
+  }
+
+  try {
+    if (!receipt.id.startsWith('rcp-')) {
+      await deleteDoc(doc(db, 'feeReceipts', receipt.id));
+    }
+  } catch (err) {
+    console.warn('Firestore deleteFeeReceipt error:', err);
+  }
+
+  try {
+    const existing = await getFeeReceipts();
+    const updated = existing.filter(r => r.id !== receipt.id);
+    localStorage.setItem(STORAGE_FEE_RECEIPTS_KEY, JSON.stringify(updated));
+  } catch {
+    // ignore
+  }
+
+  await logActivity(
+    'Reversed Fee Receipt',
+    `Deleted & reversed receipt ${receipt.receiptNumber} (₹${receipt.totalAmount}) for ${receipt.studentName}`
+  );
+};
+
 // Attendance
 export const getAttendanceByMonth = async (monthStart: string, monthEnd: string): Promise<Attendance[]> => {
   const q = query(
@@ -240,7 +438,7 @@ export const clearActivityLogs = async (): Promise<void> => {
 };
 
 export const resetAllSoftwareData = async (): Promise<void> => {
-  const collections = ['students', 'fees', 'attendance', 'finances', 'activityLogs'];
+  const collections = ['students', 'fees', 'feeReceipts', 'attendance', 'finances', 'staffSalaries', 'accruals', 'activityLogs'];
   for (const col of collections) {
     const snap = await getDocs(collection(db, col));
     const deletes = snap.docs.map(d => deleteDoc(d.ref));

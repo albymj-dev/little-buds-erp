@@ -114,6 +114,41 @@ export interface Fee {
   paymentMode?: string;
   notes?: string;
   terms?: string;
+  receiptHistory?: FeeReceiptHistoryEntry[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface FeeReceiptHistoryEntry {
+  receiptId: string;
+  receiptNumber: string;
+  date: string; // YYYY-MM-DD
+  amount: number;
+  paymentMode: string;
+  referenceNumber?: string;
+}
+
+export interface FeeReceiptAllocation {
+  feeId: string;
+  feeType: string;
+  feeDueDate: string;
+  feeTotalAmount: number;
+  allocatedAmount: number;
+}
+
+export interface FeeReceipt {
+  id?: string;
+  receiptNumber: string;
+  receiptDate: string; // YYYY-MM-DD
+  studentId: string;
+  studentName: string;
+  totalAmount: number;
+  allocatedTotal: number;
+  unallocatedAmount?: number;
+  paymentMode: string;
+  referenceNumber?: string;
+  notes?: string;
+  allocations: FeeReceiptAllocation[];
   createdAt?: string;
   updatedAt?: string;
 }
@@ -134,8 +169,8 @@ export interface Attendance {
   createdAt?: string;
 }
 
-export type TransactionType = 'Income' | 'Expense' | 'Asset' | 'Investment' | 'Deposit' | 'Transfer' | 'Salary' | 'Accrual' | 'AccrualSettlement' | 'Custom';
-export type PurchaseType = 'Expense' | 'Asset' | 'Investment' | 'Deposit' | 'Transfer' | 'Salary' | 'Accrual' | 'AccrualSettlement' | 'Custom';
+export type TransactionType = 'Income' | 'Expense' | 'Asset' | 'Investment' | 'Deposit' | 'Transfer' | 'Salary' | 'SalaryAccrual' | 'SalarySettlement' | 'Accrual' | 'AccrualSettlement' | 'Custom';
+export type PurchaseType = 'Expense' | 'Asset' | 'Investment' | 'Deposit' | 'Transfer' | 'Salary' | 'SalaryAccrual' | 'SalarySettlement' | 'Accrual' | 'AccrualSettlement' | 'Custom';
 
 export interface AssetDetails {
   assetName: string;
@@ -185,18 +220,21 @@ export interface StaffSalary {
   id?: string;
   staffName: string;
   designation?: string;
-  salaryMonth: string; // e.g. "October 2026"
-  totalSalary: number; // Scheduled monthly salary
+  salaryMonth: string; // e.g. "2026-10"
+  accrualDate?: string; // YYYY-MM-DD when salary liability was accrued
+  entryMode?: 'Accrual' | 'Immediate';
+  totalSalary: number; // Scheduled / accrued monthly salary
   amountPaid: number;  // Amount paid so far
   balanceDue: number;  // Outstanding salary payable
   advanceAmount?: number; // Advance amount if paid more than scheduled
   status: 'Paid' | 'Partially Paid' | 'Pending' | 'Advance';
-  paymentDate: string; // DD/MM/YYYY or YYYY-MM-DD
-  paymentMode: string; // 'Bank Transfer', 'Cash', 'UPI', 'Cheque'
+  paymentDate?: string; // DD/MM/YYYY or YYYY-MM-DD
+  paymentMode?: string; // 'Bank Transfer', 'Cash', 'UPI', 'Cheque'
   description?: string;
   ledgerAccountCode?: string; // Default '5010'
   liabilityAccountCode?: string; // Default '2030'
-  transactionId?: string; // Linked FinanceTransaction ID
+  accrualTransactionId?: string; // Linked SalaryAccrual FinanceTransaction ID
+  transactionId?: string; // Linked initial payment FinanceTransaction ID
   paymentHistory?: SalaryPaymentRecord[];
   createdAt?: string;
   updatedAt?: string;
@@ -231,17 +269,20 @@ export interface AccruedExpense {
   id?: string;
   category: string; // Expense category (e.g. Rent, Utilities, Consumables, or custom)
   vendorOrRecipient: string; // Landlord, vendor, service provider, consultant
-  amount: number; // Incurred amount
+  purchaseMode?: 'Credit' | 'Immediate'; // Credit (Accounts Payable) or Paid Immediately
+  amount: number; // Incurred / bill amount
   amountPaid: number; // Amount settled so far
   balanceDue: number; // Remaining outstanding liability
   status: 'Pending' | 'Partially Paid' | 'Settled';
-  incurredDate: string; // Date expense was incurred
-  dueDate: string; // Due date for payment
+  incurredDate: string; // Purchase / bill date (YYYY-MM-DD)
+  dueDate: string; // Due date for payment (YYYY-MM-DD)
+  paymentMode?: string; // Payment mode if paid immediately
+  referenceNumber?: string; // UTR / Cheque / Ref # if paid immediately
   description?: string;
   invoiceNumber?: string;
   expenseAccountCode: string; // e.g. '5020' or custom
   liabilityAccountCode: string; // e.g. '2010'
-  transactionId?: string; // Linked accrual transaction
+  transactionId?: string; // Linked accrual or immediate purchase transaction
   settlementHistory?: AccrualSettlementRecord[];
   createdAt?: string;
   updatedAt?: string;
